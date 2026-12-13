@@ -17,14 +17,22 @@ import (
 	"todo/internal/store"
 )
 
-// Run executes the CLI with the given arguments and output writers, returning an exit code.
+// Run executes the CLI in non-interactive mode with the given arguments and output writers.
 func Run(args []string, stdout, stderr io.Writer) int {
+	return RunWithIO(args, strings.NewReader(""), stdout, stderr, false)
+}
+
+// RunWithIO executes the CLI with explicit I/O streams and interactive mode flag.
+func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interactive bool) int {
 	var dbPath string
 	var configPath string
+	var forceInteractive bool
 	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
 	globalFS.SetOutput(stderr)
 	globalFS.StringVar(&dbPath, "db", "", "path to SQLite database file")
 	globalFS.StringVar(&configPath, "config", "", "path to XDG config JSON file")
+	globalFS.BoolVar(&forceInteractive, "interactive", false, "enable interactive guided prompts")
+	globalFS.BoolVar(&forceInteractive, "i", false, "enable interactive guided prompts (shorthand)")
 	globalFS.Usage = func() {
 		printMainUsage(stderr)
 	}
@@ -34,6 +42,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		return 2
+	}
+
+	if forceInteractive {
+		interactive = true
 	}
 
 	rest := globalFS.Args()
@@ -79,29 +91,34 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	defer func() { _ = st.Close() }()
 
+	var p *prompter
+	if interactive {
+		p = newPrompter(stdin, stderr)
+	}
+
 	switch cmd {
 	case "add":
-		err = runAdd(st, cfg, cmdArgs, stdout, stderr)
+		err = runAdd(st, cfg, p, cmdArgs, stdout, stderr)
 	case "list", "ls", "tree":
 		err = runList(st, cfg, cmdArgs, stdout, stderr)
 	case "search", "find":
 		err = runSearch(st, cfg, cmdArgs, stdout, stderr)
 	case "show", "inspect", "get":
-		err = runShow(st, cfg, cmdArgs, stdout, stderr)
+		err = runShow(st, cfg, p, cmdArgs, stdout, stderr)
 	case "update", "edit":
-		err = runUpdate(st, cfg, cmdArgs, stdout, stderr)
+		err = runUpdate(st, cfg, p, cmdArgs, stdout, stderr)
 	case "status":
-		err = runStatus(st, cfg, cmdArgs, stdout, stderr)
+		err = runStatus(st, cfg, p, cmdArgs, stdout, stderr)
 	case "done", "complete":
-		err = runDone(st, cmdArgs, stdout, stderr)
+		err = runDone(st, cfg, p, cmdArgs, stdout, stderr)
 	case "reopen":
-		err = runReopen(st, cmdArgs, stdout, stderr)
+		err = runReopen(st, cfg, p, cmdArgs, stdout, stderr)
 	case "note":
-		err = runNote(st, cmdArgs, stdout, stderr)
+		err = runNote(st, cfg, p, cmdArgs, stdout, stderr)
 	case "remove", "rm", "delete":
-		err = runRemove(st, cmdArgs, stdout, stderr)
+		err = runRemove(st, cfg, p, cmdArgs, stdout, stderr)
 	case "restore":
-		err = runRestore(st, cmdArgs, stdout, stderr)
+		err = runRestore(st, cfg, p, cmdArgs, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printMainUsage(stderr)
@@ -110,6 +127,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		if errors.Is(err, errCancelled) {
+			fmt.Fprintln(stderr, "Cancelled.")
 			return 0
 		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -139,7 +160,7 @@ func printMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Hierarchical Todo Tracker (Go + SQLite)
 
 Usage:
-  todo [--db PATH] [--config PATH] <command> [options] [arguments]
+  todo [--db PATH] [--config PATH] [-i|--interactive] <command> [options] [arguments]
 
 Commands:
   add         Create a new todo (root or child under a parent)
@@ -159,6 +180,8 @@ Commands:
 Global Options:
   --db PATH       SQLite database path (default: $TODO_DB, config db_path, or ~/.todo.db)
   --config PATH   XDG config file path (default: $TODO_CONFIG, $XDG_CONFIG_HOME/todo/config.json, or ~/.config/todo/config.json)
+  -i, --interactive
+                  Force interactive guided prompts (also auto-enabled on a TTY when args are omitted)
 
 Run 'todo help <command>' or 'todo <command> --help' for command options.
 `)
@@ -318,7 +341,11 @@ func newAddFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priorit
 	return fs
 }
 
-func runAdd(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runAdd(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
+	if p != nil && len(args) == 0 {
+		return runAddInteractive(st, cfg, p, stdout)
+	}
+
 	var topic, desc, mode, priority, status, deadline string
 	var parentID int64
 	var pos int
@@ -368,6 +395,10 @@ func runAdd(st *store.Store, cfg *config.Config, args []string, stdout, stderr i
 		in.Position = &pos
 	}
 
+	return createAndPrintTodo(st, cfg, in, stdout)
+}
+
+func createAndPrintTodo(st *store.Store, cfg *config.Config, in model.CreateInput, stdout io.Writer) error {
 	created, err := st.Create(in)
 	if err != nil {
 		return err
@@ -388,6 +419,129 @@ func runAdd(st *store.Store, cfg *config.Config, args []string, stdout, stderr i
 	}
 	fmt.Fprintln(stdout, ")")
 	return nil
+}
+
+func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout io.Writer) error {
+	todos, err := st.List(model.ListFilter{})
+	if err != nil {
+		return err
+	}
+	sortTodoSlice(todos, model.ChildModeSet)
+
+	var parentID *int64
+	var selectedParent *model.Todo
+	if len(todos) > 0 {
+		options := make([]PickerOption, 0, len(todos)+1)
+		options = append(options, PickerOption{ID: 0, Label: "(none - top-level root)"})
+		byID := make(map[int64]*model.Todo, len(todos))
+		for _, t := range todos {
+			byID[t.ID] = t
+			options = append(options, PickerOption{
+				ID:    t.ID,
+				Label: fmt.Sprintf("#%d %s [%s]", t.ID, t.Topic, t.ChildMode),
+			})
+		}
+		chosen, err := p.pickOption("Select parent todo", options, 0)
+		if err != nil {
+			return err
+		}
+		if chosen.ID > 0 {
+			pid := chosen.ID
+			parentID = &pid
+			selectedParent = byID[pid]
+		}
+	}
+
+	topic, err := p.promptString("Topic", "", true)
+	if err != nil {
+		return err
+	}
+	desc, _, err := p.promptDescription("", false)
+	if err != nil {
+		return err
+	}
+	mode, err := p.promptChoice("Child mode", []string{model.ChildModeSet, model.ChildModeList}, cfg.DefaultChildMode())
+	if err != nil {
+		return err
+	}
+	prioName, err := p.promptChoice("Priority", cfg.PriorityNames(), cfg.DefaultPriority())
+	if err != nil {
+		return err
+	}
+	prioVal, err := cfg.ParsePriority(prioName)
+	if err != nil {
+		return err
+	}
+
+	status := cfg.DefaultStatus()
+	if len(cfg.Statuses) > 2 {
+		status, err = p.promptChoice("Status", cfg.StatusNames(), cfg.DefaultStatus())
+		if err != nil {
+			return err
+		}
+	}
+
+	deadline, _, err := p.promptDeadline("")
+	if err != nil {
+		return err
+	}
+
+	var posPtr *int
+	if selectedParent != nil && selectedParent.ChildMode == model.ChildModeList {
+		children, err := st.ListChildren(selectedParent.ID, false)
+		if err != nil {
+			return err
+		}
+		maxPos := len(children) + 1
+		pos, err := p.promptPosition("Position", maxPos, maxPos)
+		if err != nil {
+			return err
+		}
+		posPtr = &pos
+	}
+
+	in := model.CreateInput{
+		Topic:       topic,
+		Description: desc,
+		ParentID:    parentID,
+		ChildMode:   mode,
+		Position:    posPtr,
+		Priority:    prioVal,
+		Status:      status,
+		Deadline:    deadline,
+	}
+	return createAndPrintTodo(st, cfg, in, stdout)
+}
+
+func pickTodo(st *store.Store, cfg *config.Config, p *prompter, title string, filter model.ListFilter, pred func(*model.Todo) bool) (*model.Todo, error) {
+	todos, err := st.List(filter)
+	if err != nil {
+		return nil, err
+	}
+	sortTodoSlice(todos, model.ChildModeSet)
+
+	var options []PickerOption
+	byID := make(map[int64]*model.Todo, len(todos))
+	for _, t := range todos {
+		if pred != nil && !pred(t) {
+			continue
+		}
+		byID[t.ID] = t
+		label := fmt.Sprintf("#%d %s %s", t.ID, cfg.StatusSymbol(t.Status), t.Topic)
+		if t.DeletedAt != nil {
+			label += " [deleted]"
+		}
+		options = append(options, PickerOption{ID: t.ID, Label: label})
+	}
+	if len(options) == 0 {
+		return nil, fmt.Errorf("no matching todos available")
+	}
+
+	chosen, err := p.pickOption(title, options, -1)
+	if err != nil {
+		return nil, err
+	}
+	return byID[chosen.ID], nil
 }
 
 func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
@@ -842,18 +996,28 @@ func newShowFlagSet(out io.Writer, includeDeleted *bool) *flag.FlagSet {
 	return fs
 }
 
-func runShow(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	var includeDeleted bool
 	fs := newShowFlagSet(stderr, &includeDeleted)
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo show [--deleted] <id>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select todo to inspect", model.ListFilter{IncludeDeleted: includeDeleted}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo show [--deleted] <id>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	todo, err := st.Get(id)
@@ -1023,7 +1187,7 @@ func newUpdateFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, prio
 	return fs
 }
 
-func runUpdate(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runUpdate(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	var topic, desc, mode, priority, status, deadline string
 	var parentID int64
 	var root, clearDeadline bool
@@ -1034,16 +1198,29 @@ func runUpdate(st *store.Store, cfg *config.Config, args []string, stdout, stder
 	if err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo update <id> [options]")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select todo to update", model.ListFilter{}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo update <id> [options]")
+		}
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	if len(visited) == 0 {
-		return fmt.Errorf("no update flags provided")
+		if p == nil {
+			return fmt.Errorf("no update flags provided")
+		}
+		return runUpdateInteractive(st, cfg, p, id, stdout)
 	}
 	if (visited["parent"] || visited["p"]) && root {
 		return fmt.Errorf("cannot specify both --parent and --root")
@@ -1076,11 +1253,11 @@ func runUpdate(st *store.Store, cfg *config.Config, args []string, stdout, stder
 		in.Position = &pos
 	}
 	if visited["priority"] {
-		p, err := cfg.ParsePriority(priority)
+		pVal, err := cfg.ParsePriority(priority)
 		if err != nil {
 			return err
 		}
-		in.Priority = &p
+		in.Priority = &pVal
 	}
 	if visited["status"] {
 		if err := cfg.ValidateStatus(status); err != nil {
@@ -1108,22 +1285,214 @@ func runUpdate(st *store.Store, cfg *config.Config, args []string, stdout, stder
 	return nil
 }
 
-func runStatus(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runUpdateInteractive(st *store.Store, cfg *config.Config, p *prompter, id int64, stdout io.Writer) error {
+	todo, err := st.Get(id)
+	if err != nil {
+		return err
+	}
+	if todo.DeletedAt != nil {
+		return store.ErrDeleted
+	}
+
+	var in model.UpdateInput
+
+	newTopic, err := p.promptString("Topic", todo.Topic, true)
+	if err != nil {
+		return err
+	}
+	if newTopic != todo.Topic {
+		in.Topic = &newTopic
+	}
+
+	newDesc, descChanged, err := p.promptDescription(todo.Description, true)
+	if err != nil {
+		return err
+	}
+	if descChanged {
+		in.Description = &newDesc
+	}
+
+	newStatus, err := p.promptChoice("Status", cfg.StatusNames(), todo.Status)
+	if err != nil {
+		return err
+	}
+	if newStatus != todo.Status {
+		in.Status = &newStatus
+	}
+
+	curPrio := cfg.PriorityLabel(todo.Priority)
+	if curPrio == "" {
+		curPrio = cfg.DefaultPriority()
+	}
+	newPrioName, err := p.promptChoice("Priority", cfg.PriorityNames(), curPrio)
+	if err != nil {
+		return err
+	}
+	newPrioVal, err := cfg.ParsePriority(newPrioName)
+	if err != nil {
+		return err
+	}
+	if newPrioVal != todo.Priority {
+		in.Priority = &newPrioVal
+	}
+
+	curDue := ""
+	if todo.Deadline != nil {
+		curDue = model.FormatDeadline(*todo.Deadline)
+	}
+	newDue, dueChanged, err := p.promptDeadline(curDue)
+	if err != nil {
+		return err
+	}
+	if dueChanged {
+		in.SetDeadline = true
+		in.Deadline = newDue
+	}
+
+	newMode, err := p.promptChoice("Child mode", []string{model.ChildModeSet, model.ChildModeList}, todo.ChildMode)
+	if err != nil {
+		return err
+	}
+	if newMode != todo.ChildMode {
+		in.ChildMode = &newMode
+	}
+
+	parentChoices := []string{"keep", "pick"}
+	if todo.ParentID != nil {
+		parentChoices = append(parentChoices, "root")
+	}
+	parentAction, err := p.promptChoice("Parent", parentChoices, "keep")
+	if err != nil {
+		return err
+	}
+	effParentID := todo.ParentID
+	switch parentAction {
+	case "root":
+		in.SetParent = true
+		in.ParentID = nil
+		effParentID = nil
+	case "pick":
+		todos, err := st.List(model.ListFilter{})
+		if err != nil {
+			return err
+		}
+		sortTodoSlice(todos, model.ChildModeSet)
+		options := []PickerOption{{ID: 0, Label: "(none - top-level root)"}}
+		for _, t := range todos {
+			if t.ID == todo.ID {
+				continue
+			}
+			options = append(options, PickerOption{
+				ID:    t.ID,
+				Label: fmt.Sprintf("#%d %s [%s]", t.ID, t.Topic, t.ChildMode),
+			})
+		}
+		chosen, err := p.pickOption("Select new parent", options, 0)
+		if err != nil {
+			return err
+		}
+		in.SetParent = true
+		if chosen.ID == 0 {
+			in.ParentID = nil
+			effParentID = nil
+		} else {
+			pid := chosen.ID
+			in.ParentID = &pid
+			effParentID = &pid
+		}
+	}
+
+	if effParentID != nil {
+		parent, err := st.Get(*effParentID)
+		if err == nil && parent.ChildMode == model.ChildModeList {
+			children, err := st.ListChildren(parent.ID, false)
+			if err != nil {
+				return err
+			}
+			if in.SetParent {
+				maxPos := len(children) + 1
+				newPos, err := p.promptPosition("Position", maxPos, maxPos)
+				if err != nil {
+					return err
+				}
+				in.Position = &newPos
+			} else if len(children) > 1 {
+				defaultPos := todo.Position
+				if defaultPos < 1 || defaultPos > len(children) {
+					defaultPos = len(children)
+				}
+				newPos, err := p.promptPosition("Position", len(children), defaultPos)
+				if err != nil {
+					return err
+				}
+				if newPos != todo.Position {
+					in.Position = &newPos
+				}
+			}
+		}
+	}
+
+	if in.Topic == nil && in.Description == nil && in.ChildMode == nil && !in.SetParent &&
+		in.Position == nil && in.Priority == nil && in.Status == nil && !in.SetDeadline {
+		fmt.Fprintln(stdout, "No changes made.")
+		return nil
+	}
+
+	updated, err := st.Update(id, in)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Updated #%d: %s\n", updated.ID, updated.Topic)
+	return nil
+}
+
+func runStatus(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("status", stderr, "Usage: todo status <id> <status>")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: todo status <id> <status>")
+
+	var id int64
+	var newStatus string
+	if p != nil && fs.NArg() == 0 {
+		picked, err := pickTodo(st, cfg, p, "Select todo to update status", model.ListFilter{}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+		newStatus, err = p.promptChoice("Status", cfg.StatusNames(), picked.Status)
+		if err != nil {
+			return err
+		}
+	} else if p != nil && fs.NArg() == 1 {
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		todo, err := st.Get(id)
+		if err != nil {
+			return err
+		}
+		newStatus, err = p.promptChoice("Status", cfg.StatusNames(), todo.Status)
+		if err != nil {
+			return err
+		}
+	} else {
+		if fs.NArg() != 2 {
+			return fmt.Errorf("usage: todo status <id> <status>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		newStatus = strings.ToLower(strings.TrimSpace(fs.Arg(1)))
+		if err := cfg.ValidateStatus(newStatus); err != nil {
+			return err
+		}
 	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	newStatus := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
-	if err := cfg.ValidateStatus(newStatus); err != nil {
-		return err
-	}
+
 	updated, err := st.Update(id, model.UpdateInput{Status: &newStatus})
 	if err != nil {
 		return err
@@ -1176,17 +1545,29 @@ func runConfig(cfg *config.Config, dbPath string, args []string, stdout, stderr 
 	return nil
 }
 
-func runDone(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runDone(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("done", stderr, "Usage: todo done <id>")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo done <id>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select todo to mark done", model.ListFilter{}, func(t *model.Todo) bool {
+			return !cfg.IsDoneStatus(t.Status)
+		})
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo done <id>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	todo, changed, err := st.MarkDone(id)
@@ -1201,17 +1582,29 @@ func runDone(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runReopen(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runReopen(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("reopen", stderr, "Usage: todo reopen <id>")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo reopen <id>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select completed todo to reopen", model.ListFilter{}, func(t *model.Todo) bool {
+			return cfg.IsDoneStatus(t.Status)
+		})
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo reopen <id>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	todo, changed, err := st.Reopen(id)
@@ -1236,7 +1629,7 @@ func newNoteFlagSet(out io.Writer, msg *string) *flag.FlagSet {
 	return fs
 }
 
-func runNote(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runNote(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	var msg string
 	fs := newNoteFlagSet(stderr, &msg)
 	visited, err := parseFlags(fs, args)
@@ -1244,20 +1637,35 @@ func runNote(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: todo note <id> <text...>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select todo for note", model.ListFilter{}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: todo note <id> <text...>")
+		}
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	content := msg
 	if !visited["message"] && !visited["m"] {
-		if fs.NArg() < 2 {
+		if fs.NArg() >= 2 {
+			content = strings.Join(fs.Args()[1:], " ")
+		} else if p != nil {
+			content, err = p.promptString("Note", "", true)
+			if err != nil {
+				return err
+			}
+		} else {
 			return fmt.Errorf("note text is required")
 		}
-		content = strings.Join(fs.Args()[1:], " ")
 	} else if fs.NArg() > 1 {
 		return fmt.Errorf("unexpected positional arguments alongside --message")
 	}
@@ -1283,18 +1691,46 @@ func newRemoveFlagSet(out io.Writer, permanent, purge *bool) *flag.FlagSet {
 	return fs
 }
 
-func runRemove(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runRemove(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	var permanent, purge bool
 	fs := newRemoveFlagSet(stderr, &permanent, &purge)
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo remove [--permanent|--purge] <id>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		filter := model.ListFilter{IncludeDeleted: permanent || purge}
+		picked, err := pickTodo(st, cfg, p, "Select todo to remove", filter, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+		if !permanent && !purge {
+			mode, err := p.promptChoice("Delete mode", []string{"soft", "permanent"}, "soft")
+			if err != nil {
+				return err
+			}
+			if mode == "permanent" {
+				ok, err := p.promptConfirm(fmt.Sprintf("Permanently purge todo #%d?", id), false)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errCancelled
+				}
+				permanent = true
+			}
+		}
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo remove [--permanent|--purge] <id>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	if permanent || purge {
@@ -1313,17 +1749,27 @@ func runRemove(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runRestore(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runRestore(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("restore", stderr, "Usage: todo restore <id>")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: todo restore <id>")
-	}
-	id, err := parseID(fs.Arg(0))
-	if err != nil {
-		return err
+	var id int64
+	if fs.NArg() == 0 && p != nil {
+		picked, err := pickTodo(st, cfg, p, "Select soft-deleted todo to restore", model.ListFilter{OnlyDeleted: true}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	} else {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: todo restore <id>")
+		}
+		var err error
+		id, err = parseID(fs.Arg(0))
+		if err != nil {
+			return err
+		}
 	}
 
 	count, err := st.Restore(id)

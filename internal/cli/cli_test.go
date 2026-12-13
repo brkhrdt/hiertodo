@@ -412,3 +412,92 @@ func TestXDGConfigCLI(t *testing.T) {
 		t.Fatalf("explicit --config add failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }
+
+func runCLIInteractive(t *testing.T, dbPath, stdinData string, args ...string) (int, string, string) {
+	t.Helper()
+	fullArgs := append([]string{"--db", dbPath}, args...)
+	var out, errOut bytes.Buffer
+	code := cli.RunWithIO(fullArgs, strings.NewReader(stdinData), &out, &errOut, true)
+	return code, out.String(), errOut.String()
+}
+
+func TestInteractiveGuidedCLI(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "interactive.db")
+
+	// 1. Guided `todo add` for root list project (first item -> no parent picker shown).
+	code, out, errOut := runCLIInteractive(t, dbPath, "Launch Plan\nEnd to end launch\nlist\nhigh\n2026-12-31\n", "add")
+	if code != 0 || !strings.Contains(out, "Created #1: Launch Plan (mode: list, due: 2026-12-31)") {
+		t.Fatalf("guided add root failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 2. Guided `todo add` for child under #1 using filter text ("launch" -> Enter selects filtered #1).
+	code, out, errOut = runCLIInteractive(t, dbPath, "launch\n\nDesign API\nAPI spec\nset\nmedium\n\n1\n", "add")
+	if code != 0 || !strings.Contains(out, "Created #2: Design API (mode: set, parent: #1, pos: 1)") {
+		t.Fatalf("guided add child with filter failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 3. Guided `todo add` using fuzzy subsequence matching ("dapi" matches "Design API" -> #2) and #id direct pick.
+	code, out, errOut = runCLIInteractive(t, dbPath, "dapi\n\nWrite OpenAPI\n\nset\nnone\n\n", "add")
+	if code != 0 || !strings.Contains(out, "Created #3: Write OpenAPI (mode: set, parent: #2)") {
+		t.Fatalf("guided add fuzzy child failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 4. Guided `todo note` picking by #id and entering note text.
+	code, out, errOut = runCLIInteractive(t, dbPath, "#2\nDrafted initial endpoints\n", "note")
+	if code != 0 || !strings.Contains(out, "Added note #1 to todo #2") {
+		t.Fatalf("guided note failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 5. Guided `todo update` picking #1 and changing topic + clearing deadline.
+	code, out, errOut = runCLIInteractive(t, dbPath, "#1\nLaunch Plan v2\n\n\n\nnone\n\n\n", "update")
+	if code != 0 || !strings.Contains(out, "Updated #1: Launch Plan v2") {
+		t.Fatalf("guided update failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	show1 := mustRunCLI(t, dbPath, "show", "1")
+	if !strings.Contains(show1, "Topic:       Launch Plan v2") || !strings.Contains(show1, "Deadline:    none") {
+		t.Errorf("guided update did not persist changes:\n%s", show1)
+	}
+
+	// 6. Guided `todo show` using -i flag on RunWithIO(..., false).
+	var showOut, showErr bytes.Buffer
+	code = cli.RunWithIO([]string{"--db", dbPath, "-i", "show"}, strings.NewReader("#2\n"), &showOut, &showErr, false)
+	if code != 0 || !strings.Contains(showOut.String(), "Topic:       Design API") {
+		t.Fatalf("interactive -i show failed: code=%d out=%s err=%s", code, showOut.String(), showErr.String())
+	}
+
+	// 7. Guided `todo done` and `todo reopen`.
+	code, out, errOut = runCLIInteractive(t, dbPath, "#3\n", "done")
+	if code != 0 || !strings.Contains(out, "Marked #3 done: Write OpenAPI") {
+		t.Fatalf("guided done failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLIInteractive(t, dbPath, "1\n", "reopen")
+	if code != 0 || !strings.Contains(out, "Reopened #3: Write OpenAPI") {
+		t.Fatalf("guided reopen failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 8. Guided `todo status` with 1 arg (id given, prompt status).
+	code, out, errOut = runCLIInteractive(t, dbPath, "done\n", "status", "3")
+	if code != 0 || !strings.Contains(out, "Updated #3 status to done") {
+		t.Fatalf("guided status failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 9. Guided `todo remove` (soft) and `todo restore`, then cancel via 'q'.
+	code, out, errOut = runCLIInteractive(t, dbPath, "#3\nsoft\n", "remove")
+	if code != 0 || !strings.Contains(out, "Soft-deleted todo #3") {
+		t.Fatalf("guided remove failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLIInteractive(t, dbPath, "1\n", "restore")
+	if code != 0 || !strings.Contains(out, "Restored todo #3") {
+		t.Fatalf("guided restore failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runCLIInteractive(t, dbPath, "q\n", "done")
+	if code != 0 || !strings.Contains(errOut, "Cancelled.") {
+		t.Fatalf("expected clean cancel on 'q', code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 10. Guided `todo remove` permanent with confirmation.
+	code, out, errOut = runCLIInteractive(t, dbPath, "#3\npermanent\ny\n", "remove")
+	if code != 0 || !strings.Contains(out, "Permanently purged todo #3") {
+		t.Fatalf("guided permanent remove failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
