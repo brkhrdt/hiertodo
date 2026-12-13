@@ -421,10 +421,20 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 
+	noteSummaries, err := st.NoteSummaries()
+	if err != nil {
+		return err
+	}
+
 	for _, r := range roots {
-		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0)
+		var ns *model.NoteSummary
+		if summary, ok := noteSummaries[r.ID]; ok {
+			s := summary
+			ns = &s
+		}
+		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0, ns)
 		fmt.Fprintln(stdout, line)
-		renderChildren(stdout, r, childrenMap, "")
+		renderChildren(stdout, r, childrenMap, noteSummaries, "")
 	}
 	return nil
 }
@@ -463,7 +473,7 @@ func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo
 	return keptRoots
 }
 
-func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, prefix string) {
+func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, prefix string) {
 	children := childrenMap[parent.ID]
 	for i, child := range children {
 		isFirst := i == 0
@@ -501,13 +511,18 @@ func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*mo
 		}
 
 		hasGrandchildren := len(childrenMap[child.ID]) > 0
-		line := formatTodoLine(child, itemPrefix, hasGrandchildren)
+		var ns *model.NoteSummary
+		if summary, ok := noteSummaries[child.ID]; ok {
+			s := summary
+			ns = &s
+		}
+		line := formatTodoLine(child, itemPrefix, hasGrandchildren, ns)
 		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
-		renderChildren(w, child, childrenMap, nextPrefix)
+		renderChildren(w, child, childrenMap, noteSummaries, nextPrefix)
 	}
 }
 
-func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool) string {
+func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary) string {
 	box := "[ ]"
 	if t.Status == model.StatusDone {
 		box = "[x]"
@@ -523,6 +538,13 @@ func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool) string {
 	}
 	if label := model.PriorityLabel(t.Priority); label != "" {
 		fmt.Fprintf(&b, " (%s)", label)
+	}
+	if noteSummary != nil && noteSummary.Count > 0 {
+		noun := "notes"
+		if noteSummary.Count == 1 {
+			noun = "note"
+		}
+		fmt.Fprintf(&b, " [%d %s, last %s]", noteSummary.Count, noun, noteSummary.LastNoteAt.UTC().Format("2006-01-02"))
 	}
 	if t.DeletedAt != nil {
 		b.WriteString(" [deleted]")
@@ -611,6 +633,11 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	if todo.DeletedAt != nil {
 		fmt.Fprintf(stdout, "Deleted:     %s\n", formatDisplayTime(*todo.DeletedAt))
 	}
+	if len(notes) > 0 {
+		fmt.Fprintf(stdout, "Note Count:  %d (last %s)\n", len(notes), formatDisplayTime(notes[len(notes)-1].CreatedAt))
+	} else {
+		fmt.Fprintln(stdout, "Note Count:  0")
+	}
 
 	if todo.Description != "" {
 		fmt.Fprintf(stdout, "Description:\n  %s\n", strings.ReplaceAll(todo.Description, "\n", "\n  "))
@@ -631,16 +658,17 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 				}
 				prefix = fmt.Sprintf("%d. ", pos)
 			}
-			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, prefix, false))
+			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, prefix, false, nil))
 		}
 	}
 
-	fmt.Fprintln(stdout, "Notes:")
+	fmt.Fprintf(stdout, "\nNotes (%d):\n", len(notes))
 	if len(notes) == 0 {
 		fmt.Fprintln(stdout, "  (none)")
 	} else {
 		for _, n := range notes {
-			fmt.Fprintf(stdout, "  [%s] %s\n", formatDisplayTime(n.CreatedAt), n.Content)
+			content := strings.ReplaceAll(n.Content, "\n", "\n    ")
+			fmt.Fprintf(stdout, "  [%s] %s\n", formatDisplayTime(n.CreatedAt), content)
 		}
 	}
 

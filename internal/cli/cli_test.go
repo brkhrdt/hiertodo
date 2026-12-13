@@ -210,3 +210,41 @@ func TestListVsSetTreeConnectors(t *testing.T) {
 		t.Fatalf("tree output mismatch.\nGot:\n%s\nWant:\n%s", got, want)
 	}
 }
+
+func TestNotesSummaryAndShowLayout(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "notes.db")
+
+	mustRunCLI(t, dbPath, "add", "Parent Project", "--mode", "list", "-d", "Project description")
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Child One")
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Child Two")
+
+	mustRunCLI(t, dbPath, "note", "1", "First parent note")
+	mustRunCLI(t, dbPath, "note", "1", "Second\nmultiline note")
+	mustRunCLI(t, dbPath, "note", "2", "Single child note")
+
+	listOut := mustRunCLI(t, dbPath, "list")
+	if !strings.Contains(listOut, "#1 Parent Project [list] [2 notes, last ") {
+		t.Errorf("expected 2-note summary on #1 in list:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "1. [ ] #2 Child One [1 note, last ") {
+		t.Errorf("expected 1-note summary on #2 in list:\n%s", listOut)
+	}
+	if strings.Contains(listOut, "#3 Child Two [") {
+		t.Errorf("did not expect note summary on #3 without notes:\n%s", listOut)
+	}
+
+	showOut := mustRunCLI(t, dbPath, "show", "1")
+	noteCountIdx := strings.Index(showOut, "Note Count:  2 (last ")
+	descIdx := strings.Index(showOut, "Description:\n  Project description")
+	childrenIdx := strings.Index(showOut, "Children (list):")
+	notesIdx := strings.Index(showOut, "\nNotes (2):\n")
+	if noteCountIdx < 0 || descIdx < 0 || childrenIdx < 0 || notesIdx < 0 {
+		t.Fatalf("show output missing expected sections:\n%s", showOut)
+	}
+	if !(noteCountIdx < descIdx && descIdx < childrenIdx && childrenIdx < notesIdx) {
+		t.Errorf("expected metadata -> description -> children -> Notes (N) order:\n%s", showOut)
+	}
+	if !strings.Contains(showOut, "First parent note") || !strings.Contains(showOut, "Second\n    multiline note") {
+		t.Errorf("expected indented multiline note content at end:\n%s", showOut)
+	}
+}

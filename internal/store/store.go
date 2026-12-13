@@ -688,6 +688,41 @@ func (s *Store) ListNotes(todoID int64) ([]*model.Note, error) {
 	return notes, nil
 }
 
+// NoteSummaries returns per-todo note counts and latest note timestamps.
+func (s *Store) NoteSummaries() (map[int64]model.NoteSummary, error) {
+	rows, err := s.db.Query(`
+		SELECT n.todo_id, agg.cnt, n.created_at
+		FROM (SELECT todo_id, COUNT(*) AS cnt, MAX(id) AS max_id FROM notes GROUP BY todo_id) agg
+		JOIN notes n ON n.id = agg.max_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	summaries := make(map[int64]model.NoteSummary)
+	for rows.Next() {
+		var todoID int64
+		var cnt int
+		var createdStr string
+		if err := rows.Scan(&todoID, &cnt, &createdStr); err != nil {
+			return nil, err
+		}
+		lastAt, err := parseTime(createdStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse note created_at: %w", err)
+		}
+		summaries[todoID] = model.NoteSummary{
+			Count:      cnt,
+			LastNoteAt: lastAt,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return summaries, nil
+}
+
 // SoftDelete marks a todo and all of its active descendants as soft-deleted.
 // Returns the total number of items soft-deleted.
 func (s *Store) SoftDelete(id int64) (int, error) {

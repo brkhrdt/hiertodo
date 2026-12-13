@@ -44,6 +44,12 @@ type Note struct {
 	CreatedAt time.Time
 }
 
+// NoteSummary holds aggregated note metadata for a todo.
+type NoteSummary struct {
+	Count      int
+	LastNoteAt time.Time
+}
+
 // CreateInput holds parameters for creating a new todo.
 type CreateInput struct {
 	Topic       string

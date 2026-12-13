@@ -267,6 +267,41 @@ func TestDoneReopenAndAppendOnlyNotes(t *testing.T) {
 	}
 }
 
+func TestNoteSummaries(t *testing.T) {
+	st := openTestStore(t)
+
+	noNotes, _ := st.Create(model.CreateInput{Topic: "No notes"})
+	oneNote, _ := st.Create(model.CreateInput{Topic: "One note"})
+	twoNotes, _ := st.Create(model.CreateInput{Topic: "Two notes"})
+
+	n1, err := st.AddNote(oneNote.ID, "only note")
+	if err != nil {
+		t.Fatalf("add note: %v", err)
+	}
+	_, err = st.AddNote(twoNotes.ID, "first")
+	if err != nil {
+		t.Fatalf("add note 1: %v", err)
+	}
+	n2b, err := st.AddNote(twoNotes.ID, "second")
+	if err != nil {
+		t.Fatalf("add note 2: %v", err)
+	}
+
+	summaries, err := st.NoteSummaries()
+	if err != nil {
+		t.Fatalf("NoteSummaries: %v", err)
+	}
+	if _, exists := summaries[noNotes.ID]; exists {
+		t.Errorf("did not expect summary for todo without notes")
+	}
+	if s := summaries[oneNote.ID]; s.Count != 1 || !s.LastNoteAt.Equal(n1.CreatedAt) {
+		t.Errorf("oneNote summary = %+v, want count=1 last=%v", s, n1.CreatedAt)
+	}
+	if s := summaries[twoNotes.ID]; s.Count != 2 || !s.LastNoteAt.Equal(n2b.CreatedAt) {
+		t.Errorf("twoNotes summary = %+v, want count=2 last=%v", s, n2b.CreatedAt)
+	}
+}
+
 func TestSoftDeleteRestoreAndPermanentPurge(t *testing.T) {
 	st := openTestStore(t)
 
