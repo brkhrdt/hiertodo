@@ -1,9 +1,13 @@
 package store_test
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 
 	"todo/internal/model"
 	"todo/internal/store"
@@ -433,5 +437,87 @@ func TestSoftDeleteRestoreAndPermanentPurge(t *testing.T) {
 	}
 	if todoCount != 0 {
 		t.Fatalf("expected 0 todos remaining, got %d", todoCount)
+	}
+}
+
+func TestDeadlineAndLegacyMigration(t *testing.T) {
+	st := openTestStore(t)
+
+	due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	created, err := st.Create(model.CreateInput{
+		Topic:    "Tax filing",
+		Deadline: &due,
+	})
+	if err != nil {
+		t.Fatalf("create with deadline: %v", err)
+	}
+	if created.Deadline == nil || !created.Deadline.Equal(due) {
+		t.Fatalf("created deadline = %v, want %v", created.Deadline, due)
+	}
+
+	newDue := time.Date(2026, 12, 25, 14, 30, 0, 0, time.UTC)
+	updated, err := st.Update(created.ID, model.UpdateInput{
+		SetDeadline: true,
+		Deadline:    &newDue,
+	})
+	if err != nil {
+		t.Fatalf("update deadline: %v", err)
+	}
+	if updated.Deadline == nil || !updated.Deadline.Equal(newDue) {
+		t.Fatalf("updated deadline = %v, want %v", updated.Deadline, newDue)
+	}
+
+	cleared, err := st.Update(created.ID, model.UpdateInput{
+		SetDeadline: true,
+		Deadline:    nil,
+	})
+	if err != nil {
+		t.Fatalf("clear deadline: %v", err)
+	}
+	if cleared.Deadline != nil {
+		t.Fatalf("expected cleared deadline to be nil, got %v", cleared.Deadline)
+	}
+
+	// Verify migrating a legacy DB table lacking the deadline column.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite3", legacyPath)
+	if err != nil {
+		t.Fatalf("open raw legacy db: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE todos (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			topic TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			parent_id INTEGER NULL REFERENCES todos(id) ON DELETE CASCADE,
+			child_mode TEXT NOT NULL DEFAULT 'set' CHECK (child_mode IN ('list', 'set')),
+			position INTEGER NOT NULL DEFAULT 0,
+			priority INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+			completed_at TEXT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			deleted_at TEXT NULL
+		);
+		INSERT INTO todos (topic, created_at, updated_at) VALUES ('Old item', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+	`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+
+	migrated, err := store.Open(legacyPath)
+	if err != nil {
+		t.Fatalf("reopen legacy db: %v", err)
+	}
+	defer func() { _ = migrated.Close() }()
+
+	got, err := migrated.Get(1)
+	if err != nil || got.Topic != "Old item" || got.Deadline != nil {
+		t.Fatalf("unexpected migrated todo: %+v err=%v", got, err)
+	}
+	withDue, err := migrated.Update(1, model.UpdateInput{SetDeadline: true, Deadline: &due})
+	if err != nil || withDue.Deadline == nil || !withDue.Deadline.Equal(due) {
+		t.Fatalf("update deadline after migration: %+v err=%v", withDue, err)
 	}
 }

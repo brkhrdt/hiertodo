@@ -134,15 +134,15 @@ Run 'todo help <command>' or 'todo <command> --help' for command options.
 func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "add":
-		_ = newAddFlagSet(stdout, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newAddFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "list", "ls", "tree":
-		_ = newListFlagSet(stdout, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newListFlagSet(stdout, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "search", "find":
 		_ = newSearchFlagSet(stdout, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
 		_ = newShowFlagSet(stdout, nil).Parse([]string{"--help"})
 	case "update", "edit":
-		_ = newUpdateFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newUpdateFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "done", "complete":
 		fmt.Fprintln(stdout, "Usage: todo done <id>\n\nMark an active todo as completed.")
 	case "reopen":
@@ -236,7 +236,7 @@ func parseID(raw string) (int64, error) {
 	return id, nil
 }
 
-func newAddFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID *int64, pos *int) *flag.FlagSet {
+func newAddFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string, parentID *int64, pos *int) *flag.FlagSet {
 	fs := newFlagSet("add", out, "Usage: todo add [options] [topic]")
 	if topic == nil {
 		topic = new(string)
@@ -249,6 +249,9 @@ func newAddFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID 
 	}
 	if priority == nil {
 		priority = new(string)
+	}
+	if deadline == nil {
+		deadline = new(string)
 	}
 	if parentID == nil {
 		parentID = new(int64)
@@ -266,14 +269,16 @@ func newAddFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID 
 	fs.StringVar(mode, "m", model.ChildModeSet, "child ordering mode (shorthand)")
 	fs.IntVar(pos, "pos", 0, "1-based position (only valid under a 'list' parent)")
 	fs.StringVar(priority, "priority", "none", "priority: none, low, medium, high")
+	fs.StringVar(deadline, "deadline", "", "optional deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)")
+	fs.StringVar(deadline, "due", "", "optional deadline (alias for --deadline)")
 	return fs
 }
 
 func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
-	var topic, desc, mode, priority string
+	var topic, desc, mode, priority, deadline string
 	var parentID int64
 	var pos int
-	fs := newAddFlagSet(stderr, &topic, &desc, &mode, &priority, &parentID, &pos)
+	fs := newAddFlagSet(stderr, &topic, &desc, &mode, &priority, &deadline, &parentID, &pos)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -293,11 +298,20 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	var parsedDeadline *time.Time
+	if visited["deadline"] || visited["due"] {
+		parsedDeadline, err = model.ParseDeadline(deadline)
+		if err != nil {
+			return err
+		}
+	}
+
 	in := model.CreateInput{
 		Topic:       topic,
 		Description: desc,
 		ChildMode:   mode,
 		Priority:    prio,
+		Deadline:    parsedDeadline,
 	}
 	if visited["parent"] || visited["p"] {
 		if parentID <= 0 {
@@ -321,11 +335,14 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	if created.Position > 0 {
 		fmt.Fprintf(stdout, ", pos: %d", created.Position)
 	}
+	if created.Deadline != nil {
+		fmt.Fprintf(stdout, ", due: %s", model.FormatDeadline(*created.Deadline))
+	}
 	fmt.Fprintln(stdout, ")")
 	return nil
 }
 
-func newListFlagSet(out io.Writer, parentID *int64, status, search *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+func newListFlagSet(out io.Writer, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
 	fs := newFlagSet("list", out, "Usage: todo list [options]")
 	if parentID == nil {
 		parentID = new(int64)
@@ -342,11 +359,15 @@ func newListFlagSet(out io.Writer, parentID *int64, status, search *string, incl
 	if onlyDeleted == nil {
 		onlyDeleted = new(bool)
 	}
+	if overdue == nil {
+		overdue = new(bool)
+	}
 	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
 	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
+	fs.BoolVar(overdue, "overdue", false, "show only open todos past their deadline")
 	return fs
 }
 
@@ -404,8 +425,8 @@ func buildTodoTree(todos []*model.Todo) (map[int64]*model.Todo, map[int64][]*mod
 func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
 	var status, searchQuery string
-	var includeDeleted, onlyDeleted bool
-	fs := newListFlagSet(stderr, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted)
+	var includeDeleted, onlyDeleted, overdueOnly bool
+	fs := newListFlagSet(stderr, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -463,6 +484,13 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	if status != "all" {
 		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
 			return t.Status == status
+		})
+	}
+
+	if overdueOnly {
+		now := time.Now()
+		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
+			return t.Status != model.StatusDone && t.Deadline != nil && model.IsOverdue(*t.Deadline, now)
 		})
 	}
 
@@ -727,6 +755,14 @@ func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool, noteSumm
 	if label := model.PriorityLabel(t.Priority); label != "" {
 		fmt.Fprintf(&b, " (%s)", label)
 	}
+	if t.Deadline != nil {
+		dueStr := model.FormatDeadline(*t.Deadline)
+		if t.Status != model.StatusDone && model.IsOverdue(*t.Deadline, time.Now()) {
+			fmt.Fprintf(&b, " [due %s OVERDUE]", dueStr)
+		} else {
+			fmt.Fprintf(&b, " [due %s]", dueStr)
+		}
+	}
 	if noteSummary != nil && noteSummary.Count > 0 {
 		noun := "notes"
 		if noteSummary.Count == 1 {
@@ -816,6 +852,16 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	if (parent != nil && parent.ChildMode == model.ChildModeList) || todo.Position > 0 {
 		fmt.Fprintf(stdout, "Position:    %d\n", todo.Position)
 	}
+	if todo.Deadline != nil {
+		dueStr := model.FormatDeadline(*todo.Deadline)
+		if todo.Status != model.StatusDone && model.IsOverdue(*todo.Deadline, time.Now()) {
+			fmt.Fprintf(stdout, "Deadline:    %s (overdue)\n", dueStr)
+		} else {
+			fmt.Fprintf(stdout, "Deadline:    %s\n", dueStr)
+		}
+	} else {
+		fmt.Fprintln(stdout, "Deadline:    none")
+	}
 	fmt.Fprintf(stdout, "Created:     %s\n", formatDisplayTime(todo.CreatedAt))
 	fmt.Fprintf(stdout, "Updated:     %s\n", formatDisplayTime(todo.UpdatedAt))
 	if todo.DeletedAt != nil {
@@ -867,7 +913,7 @@ func formatDisplayTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID *int64, root *bool, pos *int) *flag.FlagSet {
+func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string, parentID *int64, root, clearDeadline *bool, pos *int) *flag.FlagSet {
 	fs := newFlagSet("update", out, "Usage: todo update <id> [options]")
 	if topic == nil {
 		topic = new(string)
@@ -881,11 +927,17 @@ func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority *string, parent
 	if priority == nil {
 		priority = new(string)
 	}
+	if deadline == nil {
+		deadline = new(string)
+	}
 	if parentID == nil {
 		parentID = new(int64)
 	}
 	if root == nil {
 		root = new(bool)
+	}
+	if clearDeadline == nil {
+		clearDeadline = new(bool)
 	}
 	if pos == nil {
 		pos = new(int)
@@ -901,15 +953,18 @@ func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority *string, parent
 	fs.BoolVar(root, "root", false, "move todo to top-level (clear parent)")
 	fs.IntVar(pos, "pos", 0, "new 1-based position (under a 'list' parent)")
 	fs.StringVar(priority, "priority", "", "new priority: none, low, medium, high")
+	fs.StringVar(deadline, "deadline", "", "new deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or none)")
+	fs.StringVar(deadline, "due", "", "new deadline (alias for --deadline)")
+	fs.BoolVar(clearDeadline, "clear-deadline", false, "clear the deadline")
 	return fs
 }
 
 func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
-	var topic, desc, mode, priority string
+	var topic, desc, mode, priority, deadline string
 	var parentID int64
-	var root bool
+	var root, clearDeadline bool
 	var pos int
-	fs := newUpdateFlagSet(stderr, &topic, &desc, &mode, &priority, &parentID, &root, &pos)
+	fs := newUpdateFlagSet(stderr, &topic, &desc, &mode, &priority, &deadline, &parentID, &root, &clearDeadline, &pos)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -928,6 +983,9 @@ func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	}
 	if (visited["parent"] || visited["p"]) && root {
 		return fmt.Errorf("cannot specify both --parent and --root")
+	}
+	if (visited["deadline"] || visited["due"]) && clearDeadline {
+		return fmt.Errorf("cannot specify both --deadline and --clear-deadline")
 	}
 
 	var in model.UpdateInput
@@ -959,6 +1017,17 @@ func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		in.Priority = &p
+	}
+	if clearDeadline {
+		in.SetDeadline = true
+		in.Deadline = nil
+	} else if visited["deadline"] || visited["due"] {
+		dl, err := model.ParseDeadline(deadline)
+		if err != nil {
+			return err
+		}
+		in.SetDeadline = true
+		in.Deadline = dl
 	}
 
 	updated, err := st.Update(id, in)

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS todos (
 	position INTEGER NOT NULL DEFAULT 0,
 	priority INTEGER NOT NULL DEFAULT 0,
 	status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+	deadline TEXT NULL,
 	completed_at TEXT NULL,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
@@ -123,7 +124,39 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
 	}
+	hasDeadline, err := s.hasColumn("todos", "deadline")
+	if err != nil {
+		return fmt.Errorf("inspect todos columns: %w", err)
+	}
+	if !hasDeadline {
+		if _, err := s.db.Exec(`ALTER TABLE todos ADD COLUMN deadline TEXT NULL`); err != nil {
+			return fmt.Errorf("add deadline column: %w", err)
+		}
+	}
 	return nil
+}
+
+func (s *Store) hasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dfltValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func formatTime(t time.Time) string {
@@ -153,12 +186,12 @@ type rowScanner interface {
 	Scan(dest ...interface{}) error
 }
 
-const todoSelectCols = `id, topic, description, parent_id, child_mode, position, priority, status, completed_at, created_at, updated_at, deleted_at`
+const todoSelectCols = `id, topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at, deleted_at`
 
 func scanTodo(sc rowScanner) (*model.Todo, error) {
 	var t model.Todo
 	var parentID sql.NullInt64
-	var completedAt, deletedAt sql.NullString
+	var deadline, completedAt, deletedAt sql.NullString
 	var createdAtStr, updatedAtStr string
 
 	err := sc.Scan(
@@ -170,6 +203,7 @@ func scanTodo(sc rowScanner) (*model.Todo, error) {
 		&t.Position,
 		&t.Priority,
 		&t.Status,
+		&deadline,
 		&completedAt,
 		&createdAtStr,
 		&updatedAtStr,
@@ -182,6 +216,9 @@ func scanTodo(sc rowScanner) (*model.Todo, error) {
 	if parentID.Valid {
 		v := parentID.Int64
 		t.ParentID = &v
+	}
+	if t.Deadline, err = parseNullableTime(deadline); err != nil {
+		return nil, fmt.Errorf("parse deadline: %w", err)
 	}
 	if t.CompletedAt, err = parseNullableTime(completedAt); err != nil {
 		return nil, fmt.Errorf("parse completed_at: %w", err)
@@ -276,11 +313,15 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 	if in.ParentID != nil {
 		parentVal = *in.ParentID
 	}
+	var deadlineVal interface{}
+	if in.Deadline != nil {
+		deadlineVal = formatTime(*in.Deadline)
+	}
 
 	res, err := tx.Exec(
-		`INSERT INTO todos (topic, description, parent_id, child_mode, position, priority, status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		topic, in.Description, parentVal, mode, pos, in.Priority, model.StatusOpen, nowStr, nowStr,
+		`INSERT INTO todos (topic, description, parent_id, child_mode, position, priority, status, deadline, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		topic, in.Description, parentVal, mode, pos, in.Priority, model.StatusOpen, deadlineVal, nowStr, nowStr,
 	)
 	if err != nil {
 		return nil, err
@@ -394,6 +435,9 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 			return nil, fmt.Errorf("%w: priority must be between 0 and 3", ErrInvalidInput)
 		}
 		todo.Priority = *in.Priority
+	}
+	if in.SetDeadline {
+		todo.Deadline = in.Deadline
 	}
 
 	var oldMode string
@@ -516,9 +560,13 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 	if todo.ParentID != nil {
 		parentVal = *todo.ParentID
 	}
+	var deadlineVal interface{}
+	if todo.Deadline != nil {
+		deadlineVal = formatTime(*todo.Deadline)
+	}
 	if _, err := tx.Exec(
-		`UPDATE todos SET topic = ?, description = ?, parent_id = ?, child_mode = ?, position = ?, priority = ?, updated_at = ? WHERE id = ?`,
-		todo.Topic, todo.Description, parentVal, todo.ChildMode, todo.Position, todo.Priority, nowStr, id,
+		`UPDATE todos SET topic = ?, description = ?, parent_id = ?, child_mode = ?, position = ?, priority = ?, deadline = ?, updated_at = ? WHERE id = ?`,
+		todo.Topic, todo.Description, parentVal, todo.ChildMode, todo.Position, todo.Priority, deadlineVal, nowStr, id,
 	); err != nil {
 		return nil, err
 	}

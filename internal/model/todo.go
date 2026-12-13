@@ -30,6 +30,7 @@ type Todo struct {
 	Position    int
 	Priority    int
 	Status      string
+	Deadline    *time.Time
 	CompletedAt *time.Time
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
@@ -66,6 +67,7 @@ type CreateInput struct {
 	ChildMode   string
 	Position    *int
 	Priority    int
+	Deadline    *time.Time
 }
 
 // UpdateInput holds optional partial-update fields for an existing todo.
@@ -77,6 +79,8 @@ type UpdateInput struct {
 	ParentID    *int64
 	Position    *int
 	Priority    *int
+	SetDeadline bool
+	Deadline    *time.Time
 }
 
 // ListFilter controls visibility of soft-deleted todos when listing.
@@ -135,4 +139,53 @@ func PriorityLabel(p int) string {
 	default:
 		return strconv.Itoa(p)
 	}
+}
+
+var deadlineLayouts = []string{
+	time.RFC3339,
+	"2006-01-02 15:04:05",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+// ParseDeadline parses a deadline string (YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS], RFC3339, or none/clear).
+func ParseDeadline(raw string) (*time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "none", "clear":
+		return nil, nil
+	}
+	for _, layout := range deadlineLayouts {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			utc := t.UTC()
+			return &utc, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid deadline %q (expected YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or none)", raw)
+}
+
+func isDateOnlyUTC(t time.Time) bool {
+	u := t.UTC()
+	return u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+}
+
+// FormatDeadline formats a deadline concisely as YYYY-MM-DD when at midnight UTC, or RFC3339 otherwise.
+func FormatDeadline(t time.Time) string {
+	u := t.UTC()
+	if isDateOnlyUTC(u) {
+		return u.Format("2006-01-02")
+	}
+	return u.Format(time.RFC3339)
+}
+
+// IsOverdue reports whether deadline has passed relative to now.
+// Date-only deadlines (00:00:00Z) are overdue starting the following UTC day.
+func IsOverdue(deadline, now time.Time) bool {
+	d := deadline.UTC()
+	n := now.UTC()
+	if isDateOnlyUTC(d) {
+		return d.Before(n.Truncate(24 * time.Hour))
+	}
+	return d.Before(n)
 }

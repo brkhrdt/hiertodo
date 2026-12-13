@@ -295,3 +295,49 @@ func TestSearchCLI(t *testing.T) {
 		t.Errorf("expected no matching todos message, got:\n%s", noMatchOut)
 	}
 }
+
+func TestDeadlinesCLI(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "deadlines.db")
+
+	addOut := mustRunCLI(t, dbPath, "add", "Past task", "--deadline", "2020-01-15")
+	if !strings.Contains(addOut, "due: 2020-01-15") {
+		t.Errorf("expected due date in add output: %s", addOut)
+	}
+	mustRunCLI(t, dbPath, "add", "Future task", "--due", "2099-12-31 18:30")
+	mustRunCLI(t, dbPath, "add", "Done past task", "--deadline", "2020-01-10")
+	mustRunCLI(t, dbPath, "done", "3")
+
+	listOut := mustRunCLI(t, dbPath, "list")
+	if !strings.Contains(listOut, "#1 Past task [due 2020-01-15 OVERDUE]") {
+		t.Errorf("expected OVERDUE marker on #1:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "#2 Future task [due 2099-12-31T18:30:00Z]") {
+		t.Errorf("expected future deadline on #2:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "#3 Done past task [due 2020-01-10]") || strings.Contains(listOut, "#3 Done past task [due 2020-01-10 OVERDUE]") {
+		t.Errorf("done task should not be marked OVERDUE:\n%s", listOut)
+	}
+
+	overdueOut := mustRunCLI(t, dbPath, "list", "--overdue")
+	if !strings.Contains(overdueOut, "#1 Past task") || strings.Contains(overdueOut, "#2 Future task") || strings.Contains(overdueOut, "#3 Done past task") {
+		t.Errorf("unexpected --overdue output:\n%s", overdueOut)
+	}
+
+	showPast := mustRunCLI(t, dbPath, "show", "1")
+	if !strings.Contains(showPast, "Deadline:    2020-01-15 (overdue)") {
+		t.Errorf("expected overdue deadline in show:\n%s", showPast)
+	}
+
+	mustRunCLI(t, dbPath, "update", "1", "--clear-deadline")
+	showCleared := mustRunCLI(t, dbPath, "show", "1")
+	if !strings.Contains(showCleared, "Deadline:    none") {
+		t.Errorf("expected cleared deadline in show:\n%s", showCleared)
+	}
+
+	if code, _, errOut := runCLI(t, dbPath, "update", "2", "--deadline", "2026-01-01", "--clear-deadline"); code == 0 || !strings.Contains(errOut, "cannot specify both") {
+		t.Errorf("expected conflict error for --deadline and --clear-deadline, code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := runCLI(t, dbPath, "add", "Bad due", "--deadline", "not-a-date"); code == 0 || !strings.Contains(errOut, "invalid deadline") {
+		t.Errorf("expected invalid deadline error, code=%d err=%s", code, errOut)
+	}
+}
