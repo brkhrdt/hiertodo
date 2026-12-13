@@ -12,16 +12,19 @@ import (
 	"strings"
 	"time"
 
+	"todo/internal/config"
 	"todo/internal/model"
 	"todo/internal/store"
 )
 
 // Run executes the CLI with the given arguments and output writers, returning an exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
-	dbPath := defaultDBPath()
+	var dbPath string
+	var configPath string
 	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
 	globalFS.SetOutput(stderr)
-	globalFS.StringVar(&dbPath, "db", dbPath, "path to SQLite database file")
+	globalFS.StringVar(&dbPath, "db", "", "path to SQLite database file")
+	globalFS.StringVar(&configPath, "config", "", "path to XDG config JSON file")
 	globalFS.Usage = func() {
 		printMainUsage(stderr)
 	}
@@ -42,32 +45,53 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	cmd := rest[0]
 	cmdArgs := rest[1:]
 
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error loading config: %v\n", err)
+		return 1
+	}
+
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		if len(cmdArgs) > 0 {
-			return printCommandHelp(cmdArgs[0], stdout, stderr)
+			return printCommandHelp(cmdArgs[0], cfg, stdout, stderr)
 		}
 		printMainUsage(stdout)
 		return 0
 	}
 
-	st, err := store.Open(dbPath)
+	resolvedDB := resolveDBPath(dbPath, cfg)
+
+	if cmd == "config" {
+		if err := runConfig(cfg, resolvedDB, cmdArgs, stdout, stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	st, err := store.OpenWithConfig(resolvedDB, cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "error opening database %q: %v\n", dbPath, err)
+		fmt.Fprintf(stderr, "error opening database %q: %v\n", resolvedDB, err)
 		return 1
 	}
 	defer func() { _ = st.Close() }()
 
 	switch cmd {
 	case "add":
-		err = runAdd(st, cmdArgs, stdout, stderr)
+		err = runAdd(st, cfg, cmdArgs, stdout, stderr)
 	case "list", "ls", "tree":
-		err = runList(st, cmdArgs, stdout, stderr)
+		err = runList(st, cfg, cmdArgs, stdout, stderr)
 	case "search", "find":
-		err = runSearch(st, cmdArgs, stdout, stderr)
+		err = runSearch(st, cfg, cmdArgs, stdout, stderr)
 	case "show", "inspect", "get":
-		err = runShow(st, cmdArgs, stdout, stderr)
+		err = runShow(st, cfg, cmdArgs, stdout, stderr)
 	case "update", "edit":
-		err = runUpdate(st, cmdArgs, stdout, stderr)
+		err = runUpdate(st, cfg, cmdArgs, stdout, stderr)
+	case "status":
+		err = runStatus(st, cfg, cmdArgs, stdout, stderr)
 	case "done", "complete":
 		err = runDone(st, cmdArgs, stdout, stderr)
 	case "reopen":
@@ -94,9 +118,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func defaultDBPath() string {
+func resolveDBPath(explicit string, cfg *config.Config) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
 	if env := os.Getenv("TODO_DB"); env != "" {
 		return env
+	}
+	if cfg != nil && strings.TrimSpace(cfg.DBPath) != "" {
+		return cfg.DBPath
 	}
 	home, err := os.UserHomeDir()
 	if err == nil && home != "" {
@@ -109,40 +139,45 @@ func printMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Hierarchical Todo Tracker (Go + SQLite)
 
 Usage:
-  todo [--db PATH] <command> [options] [arguments]
+  todo [--db PATH] [--config PATH] <command> [options] [arguments]
 
 Commands:
   add         Create a new todo (root or child under a parent)
   list        Display todos as a hierarchy (aliases: ls, tree)
   search      Search todos across topics, descriptions, and notes (alias: find)
   show        Inspect full details, children, and notes of a todo (aliases: inspect, get)
-  update      Update topic, description, child mode, parent, order, or priority (alias: edit)
+  update      Update topic, description, child mode, parent, order, priority, status, or deadline (alias: edit)
+  status      Set a todo's status directly
   done        Mark a todo as done (alias: complete)
   reopen      Reopen a completed todo
   note        Append a timestamped note to a todo
   remove      Soft-delete a todo, or permanently purge with --permanent/--purge (aliases: rm, delete)
   restore     Restore a soft-deleted todo
+  config      Display resolved configuration path and active settings
   help        Show help for a command
 
 Global Options:
-  --db PATH   SQLite database path (default: $TODO_DB or ~/.todo.db)
+  --db PATH       SQLite database path (default: $TODO_DB, config db_path, or ~/.todo.db)
+  --config PATH   XDG config file path (default: $TODO_CONFIG, $XDG_CONFIG_HOME/todo/config.json, or ~/.config/todo/config.json)
 
 Run 'todo help <command>' or 'todo <command> --help' for command options.
 `)
 }
 
-func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
+func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "add":
-		_ = newAddFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newAddFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "list", "ls", "tree":
-		_ = newListFlagSet(stdout, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "search", "find":
-		_ = newSearchFlagSet(stdout, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newSearchFlagSet(stdout, cfg, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
 		_ = newShowFlagSet(stdout, nil).Parse([]string{"--help"})
 	case "update", "edit":
-		_ = newUpdateFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newUpdateFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "status":
+		fmt.Fprintln(stdout, "Usage: todo status <id> <status>\n\nSet a todo's status.")
 	case "done", "complete":
 		fmt.Fprintln(stdout, "Usage: todo done <id>\n\nMark an active todo as completed.")
 	case "reopen":
@@ -153,6 +188,8 @@ func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
 		_ = newRemoveFlagSet(stdout, nil, nil).Parse([]string{"--help"})
 	case "restore":
 		fmt.Fprintln(stdout, "Usage: todo restore <id>\n\nRestore a soft-deleted todo and its batch-deleted descendants.")
+	case "config":
+		fmt.Fprintln(stdout, "Usage: todo config\n\nDisplay resolved XDG config path and active statuses, priorities, and defaults.")
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", cmd)
 		return 2
@@ -236,7 +273,10 @@ func parseID(raw string) (int64, error) {
 	return id, nil
 }
 
-func newAddFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string, parentID *int64, pos *int) *flag.FlagSet {
+func newAddFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priority, status, deadline *string, parentID *int64, pos *int) *flag.FlagSet {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	fs := newFlagSet("add", out, "Usage: todo add [options] [topic]")
 	if topic == nil {
 		topic = new(string)
@@ -249,6 +289,9 @@ func newAddFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string,
 	}
 	if priority == nil {
 		priority = new(string)
+	}
+	if status == nil {
+		status = new(string)
 	}
 	if deadline == nil {
 		deadline = new(string)
@@ -265,20 +308,21 @@ func newAddFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string,
 	fs.StringVar(desc, "d", "", "detailed description (shorthand)")
 	fs.Int64Var(parentID, "parent", 0, "parent todo ID")
 	fs.Int64Var(parentID, "p", 0, "parent todo ID (shorthand)")
-	fs.StringVar(mode, "mode", model.ChildModeSet, "child ordering mode: 'list' or 'set'")
-	fs.StringVar(mode, "m", model.ChildModeSet, "child ordering mode (shorthand)")
+	fs.StringVar(mode, "mode", cfg.DefaultChildMode(), "child ordering mode: 'list' or 'set'")
+	fs.StringVar(mode, "m", cfg.DefaultChildMode(), "child ordering mode (shorthand)")
 	fs.IntVar(pos, "pos", 0, "1-based position (only valid under a 'list' parent)")
-	fs.StringVar(priority, "priority", "none", "priority: none, low, medium, high")
+	fs.StringVar(priority, "priority", cfg.DefaultPriority(), "priority: "+strings.Join(cfg.PriorityNames(), ", "))
+	fs.StringVar(status, "status", cfg.DefaultStatus(), "initial status: "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(deadline, "deadline", "", "optional deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)")
 	fs.StringVar(deadline, "due", "", "optional deadline (alias for --deadline)")
 	return fs
 }
 
-func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
-	var topic, desc, mode, priority, deadline string
+func runAdd(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+	var topic, desc, mode, priority, status, deadline string
 	var parentID int64
 	var pos int
-	fs := newAddFlagSet(stderr, &topic, &desc, &mode, &priority, &deadline, &parentID, &pos)
+	fs := newAddFlagSet(stderr, cfg, &topic, &desc, &mode, &priority, &status, &deadline, &parentID, &pos)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -293,7 +337,7 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
-	prio, err := model.ParsePriority(priority)
+	prio, err := cfg.ParsePriority(priority)
 	if err != nil {
 		return err
 	}
@@ -311,6 +355,7 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		Description: desc,
 		ChildMode:   mode,
 		Priority:    prio,
+		Status:      status,
 		Deadline:    parsedDeadline,
 	}
 	if visited["parent"] || visited["p"] {
@@ -329,6 +374,9 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	}
 
 	fmt.Fprintf(stdout, "Created #%d: %s (mode: %s", created.ID, created.Topic, created.ChildMode)
+	if created.Status != cfg.DefaultStatus() {
+		fmt.Fprintf(stdout, ", status: %s", created.Status)
+	}
 	if created.ParentID != nil {
 		fmt.Fprintf(stdout, ", parent: #%d", *created.ParentID)
 	}
@@ -342,7 +390,10 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func newListFlagSet(out io.Writer, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
+func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	fs := newFlagSet("list", out, "Usage: todo list [options]")
 	if parentID == nil {
 		parentID = new(int64)
@@ -363,7 +414,7 @@ func newListFlagSet(out io.Writer, parentID *int64, status, search *string, incl
 		overdue = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
-	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
+	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
@@ -371,7 +422,10 @@ func newListFlagSet(out io.Writer, parentID *int64, status, search *string, incl
 	return fs
 }
 
-func newSearchFlagSet(out io.Writer, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	fs := newFlagSet("search", out, "Usage: todo search [options] <query...>")
 	if parentID == nil {
 		parentID = new(int64)
@@ -386,7 +440,7 @@ func newSearchFlagSet(out io.Writer, parentID *int64, status *string, includeDel
 		onlyDeleted = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "search within subtree rooted at parent ID")
-	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
+	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	return fs
@@ -422,11 +476,11 @@ func buildTodoTree(todos []*model.Todo) (map[int64]*model.Todo, map[int64][]*mod
 	return byID, childrenMap, roots
 }
 
-func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
 	var status, searchQuery string
 	var includeDeleted, onlyDeleted, overdueOnly bool
-	fs := newListFlagSet(stderr, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
+	fs := newListFlagSet(stderr, cfg, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -438,8 +492,8 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status != "all" {
-		if err := model.ValidateStatus(status); err != nil {
-			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
+		if err := cfg.ValidateStatus(status); err != nil {
+			return fmt.Errorf("invalid status filter %q (must be all, %s)", status, strings.Join(cfg.StatusNames(), ", "))
 		}
 	}
 
@@ -490,7 +544,7 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	if overdueOnly {
 		now := time.Now()
 		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
-			return t.Status != model.StatusDone && t.Deadline != nil && model.IsOverdue(*t.Deadline, now)
+			return !cfg.IsDoneStatus(t.Status) && t.Deadline != nil && model.IsOverdue(*t.Deadline, now)
 		})
 	}
 
@@ -510,18 +564,18 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0, ns)
+		line := formatTodoLine(r, cfg, "", len(childrenMap[r.ID]) > 0, ns)
 		fmt.Fprintln(stdout, line)
-		renderChildren(stdout, r, childrenMap, noteSummaries, nil, "", "")
+		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, nil, "", "")
 	}
 	return nil
 }
 
-func runSearch(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runSearch(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
 	var status string
 	var includeDeleted, onlyDeleted bool
-	fs := newSearchFlagSet(stderr, &parentID, &status, &includeDeleted, &onlyDeleted)
+	fs := newSearchFlagSet(stderr, cfg, &parentID, &status, &includeDeleted, &onlyDeleted)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -534,8 +588,8 @@ func runSearch(st *store.Store, args []string, stdout, stderr io.Writer) error {
 
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status != "all" {
-		if err := model.ValidateStatus(status); err != nil {
-			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
+		if err := cfg.ValidateStatus(status); err != nil {
+			return fmt.Errorf("invalid status filter %q (must be all, %s)", status, strings.Join(cfg.StatusNames(), ", "))
 		}
 	}
 
@@ -591,10 +645,10 @@ func runSearch(st *store.Store, args []string, stdout, stderr io.Writer) error {
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0, ns)
+		line := formatTodoLine(r, cfg, "", len(childrenMap[r.ID]) > 0, ns)
 		fmt.Fprintln(stdout, line)
 		printMatchContext(stdout, r, matches[r.ID], query, "  ")
-		renderChildren(stdout, r, childrenMap, noteSummaries, matches, query, "")
+		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, matches, query, "")
 	}
 	return nil
 }
@@ -633,7 +687,7 @@ func filterTreeByPredicate(roots []*model.Todo, childrenMap map[int64][]*model.T
 	return keptRoots
 }
 
-func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, matches map[int64]*model.SearchMatch, query, prefix string) {
+func renderChildren(w io.Writer, parent *model.Todo, cfg *config.Config, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, matches map[int64]*model.SearchMatch, query, prefix string) {
 	children := childrenMap[parent.ID]
 	for i, child := range children {
 		isFirst := i == 0
@@ -676,12 +730,12 @@ func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*mo
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(child, itemPrefix, hasGrandchildren, ns)
+		line := formatTodoLine(child, cfg, itemPrefix, hasGrandchildren, ns)
 		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
 		if matches != nil {
 			printMatchContext(w, child, matches[child.ID], query, nextPrefix+"  ")
 		}
-		renderChildren(w, child, childrenMap, noteSummaries, matches, query, nextPrefix)
+		renderChildren(w, child, cfg, childrenMap, noteSummaries, matches, query, nextPrefix)
 	}
 }
 
@@ -738,26 +792,29 @@ func snippetAround(text, query string, maxLen int) string {
 	return b.String()
 }
 
-func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary) string {
-	box := "[ ]"
-	if t.Status == model.StatusDone {
-		box = "[x]"
+func formatTodoLine(t *model.Todo, cfg *config.Config, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary) string {
+	if cfg == nil {
+		cfg = config.Default()
 	}
+	box := cfg.StatusSymbol(t.Status)
 
 	var b strings.Builder
 	b.WriteString(itemPrefix)
 	b.WriteString(box)
 	fmt.Fprintf(&b, " #%d %s", t.ID, t.Topic)
 
+	if t.Status != cfg.DefaultStatus() && t.Status != cfg.DoneStatus() {
+		fmt.Fprintf(&b, " (%s)", t.Status)
+	}
 	if hasChildren || t.ChildMode == model.ChildModeList {
 		fmt.Fprintf(&b, " [%s]", t.ChildMode)
 	}
-	if label := model.PriorityLabel(t.Priority); label != "" {
+	if label := cfg.PriorityLabel(t.Priority); label != "" {
 		fmt.Fprintf(&b, " (%s)", label)
 	}
 	if t.Deadline != nil {
 		dueStr := model.FormatDeadline(*t.Deadline)
-		if t.Status != model.StatusDone && model.IsOverdue(*t.Deadline, time.Now()) {
+		if !cfg.IsDoneStatus(t.Status) && model.IsOverdue(*t.Deadline, time.Now()) {
 			fmt.Fprintf(&b, " [due %s OVERDUE]", dueStr)
 		} else {
 			fmt.Fprintf(&b, " [due %s]", dueStr)
@@ -785,7 +842,7 @@ func newShowFlagSet(out io.Writer, includeDeleted *bool) *flag.FlagSet {
 	return fs
 }
 
-func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
+func runShow(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
 	var includeDeleted bool
 	fs := newShowFlagSet(stderr, &includeDeleted)
 	if _, err := parseFlags(fs, args); err != nil {
@@ -832,7 +889,7 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "Status:      %s\n", todo.Status)
 	}
 
-	prio := model.PriorityLabel(todo.Priority)
+	prio := cfg.PriorityLabel(todo.Priority)
 	if prio == "" {
 		prio = "none"
 	}
@@ -854,7 +911,7 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	}
 	if todo.Deadline != nil {
 		dueStr := model.FormatDeadline(*todo.Deadline)
-		if todo.Status != model.StatusDone && model.IsOverdue(*todo.Deadline, time.Now()) {
+		if !cfg.IsDoneStatus(todo.Status) && model.IsOverdue(*todo.Deadline, time.Now()) {
 			fmt.Fprintf(stdout, "Deadline:    %s (overdue)\n", dueStr)
 		} else {
 			fmt.Fprintf(stdout, "Deadline:    %s\n", dueStr)
@@ -892,7 +949,7 @@ func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
 				}
 				prefix = fmt.Sprintf("%d. ", pos)
 			}
-			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, prefix, false, nil))
+			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, cfg, prefix, false, nil))
 		}
 	}
 
@@ -913,7 +970,10 @@ func formatDisplayTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority, deadline *string, parentID *int64, root, clearDeadline *bool, pos *int) *flag.FlagSet {
+func newUpdateFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priority, status, deadline *string, parentID *int64, root, clearDeadline *bool, pos *int) *flag.FlagSet {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	fs := newFlagSet("update", out, "Usage: todo update <id> [options]")
 	if topic == nil {
 		topic = new(string)
@@ -926,6 +986,9 @@ func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority, deadline *stri
 	}
 	if priority == nil {
 		priority = new(string)
+	}
+	if status == nil {
+		status = new(string)
 	}
 	if deadline == nil {
 		deadline = new(string)
@@ -952,19 +1015,20 @@ func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority, deadline *stri
 	fs.Int64Var(parentID, "p", 0, "new parent todo ID (shorthand)")
 	fs.BoolVar(root, "root", false, "move todo to top-level (clear parent)")
 	fs.IntVar(pos, "pos", 0, "new 1-based position (under a 'list' parent)")
-	fs.StringVar(priority, "priority", "", "new priority: none, low, medium, high")
+	fs.StringVar(priority, "priority", "", "new priority: "+strings.Join(cfg.PriorityNames(), ", "))
+	fs.StringVar(status, "status", "", "new status: "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(deadline, "deadline", "", "new deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or none)")
 	fs.StringVar(deadline, "due", "", "new deadline (alias for --deadline)")
 	fs.BoolVar(clearDeadline, "clear-deadline", false, "clear the deadline")
 	return fs
 }
 
-func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
-	var topic, desc, mode, priority, deadline string
+func runUpdate(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+	var topic, desc, mode, priority, status, deadline string
 	var parentID int64
 	var root, clearDeadline bool
 	var pos int
-	fs := newUpdateFlagSet(stderr, &topic, &desc, &mode, &priority, &deadline, &parentID, &root, &clearDeadline, &pos)
+	fs := newUpdateFlagSet(stderr, cfg, &topic, &desc, &mode, &priority, &status, &deadline, &parentID, &root, &clearDeadline, &pos)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -1012,11 +1076,17 @@ func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		in.Position = &pos
 	}
 	if visited["priority"] {
-		p, err := model.ParsePriority(priority)
+		p, err := cfg.ParsePriority(priority)
 		if err != nil {
 			return err
 		}
 		in.Priority = &p
+	}
+	if visited["status"] {
+		if err := cfg.ValidateStatus(status); err != nil {
+			return err
+		}
+		in.Status = &status
 	}
 	if clearDeadline {
 		in.SetDeadline = true
@@ -1035,6 +1105,74 @@ func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "Updated #%d: %s\n", updated.ID, updated.Topic)
+	return nil
+}
+
+func runStatus(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("status", stderr, "Usage: todo status <id> <status>")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: todo status <id> <status>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	newStatus := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
+	if err := cfg.ValidateStatus(newStatus); err != nil {
+		return err
+	}
+	updated, err := st.Update(id, model.UpdateInput{Status: &newStatus})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Updated #%d status to %s: %s\n", updated.ID, updated.Status, updated.Topic)
+	return nil
+}
+
+func runConfig(cfg *config.Config, dbPath string, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("config", stderr, "Usage: todo config")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: todo config")
+	}
+
+	source := cfg.SourcePath
+	if source == "" {
+		source = "(none)"
+	}
+	state := "built-in defaults (file not found)"
+	if cfg.LoadedFromFile {
+		state = "loaded from file"
+	}
+	fmt.Fprintf(stdout, "Config File:        %s (%s)\n", source, state)
+	fmt.Fprintf(stdout, "Database Path:      %s\n", dbPath)
+	fmt.Fprintf(stdout, "Default Child Mode: %s\n", cfg.DefaultChildMode())
+	fmt.Fprintf(stdout, "Default Status:     %s\n", cfg.DefaultStatus())
+	fmt.Fprintf(stdout, "Done Status:        %s\n", cfg.DoneStatus())
+	fmt.Fprintf(stdout, "Default Priority:   %s\n", cfg.DefaultPriority())
+
+	fmt.Fprintln(stdout, "Statuses:")
+	for _, s := range cfg.Statuses {
+		kind := "open"
+		if s.Done {
+			kind = "done"
+		}
+		fmt.Fprintf(stdout, "  %-14s %s (%s)\n", s.Name, s.Symbol, kind)
+	}
+
+	fmt.Fprintln(stdout, "Priorities:")
+	for _, p := range cfg.Priorities {
+		if len(p.Aliases) > 0 {
+			fmt.Fprintf(stdout, "  %d: %s (aliases: %s)\n", p.Value, p.Name, strings.Join(p.Aliases, ", "))
+		} else {
+			fmt.Fprintf(stdout, "  %d: %s\n", p.Value, p.Name)
+		}
+	}
 	return nil
 }
 

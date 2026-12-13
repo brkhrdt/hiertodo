@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -339,5 +340,75 @@ func TestDeadlinesCLI(t *testing.T) {
 	}
 	if code, _, errOut := runCLI(t, dbPath, "add", "Bad due", "--deadline", "not-a-date"); code == 0 || !strings.Contains(errOut, "invalid deadline") {
 		t.Errorf("expected invalid deadline error, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestXDGConfigCLI(t *testing.T) {
+	tmpDir := t.TempDir()
+	xdgConfigDir := filepath.Join(tmpDir, "xdg")
+	todoCfgDir := filepath.Join(xdgConfigDir, "todo")
+	if err := os.MkdirAll(todoCfgDir, 0755); err != nil {
+		t.Fatalf("mkdir xdg: %v", err)
+	}
+	cfgPath := filepath.Join(todoCfgDir, "config.json")
+	cfgJSON := `{
+		"default_child_mode": "set",
+		"default_status": "open",
+		"done_status": "archived",
+		"statuses": [
+			{"name": "open", "symbol": "[ ]", "done": false},
+			{"name": "in_progress", "symbol": "[~]", "done": false},
+			{"name": "blocked", "symbol": "[!]", "done": false},
+			{"name": "archived", "symbol": "[A]", "done": true}
+		],
+		"default_priority": "none",
+		"priorities": [
+			{"value": 0, "name": "none"},
+			{"value": 1, "name": "low"},
+			{"value": 2, "name": "medium", "aliases": ["med"]},
+			{"value": 3, "name": "high"},
+			{"value": 4, "name": "critical", "aliases": ["crit"]}
+		]
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0644); err != nil {
+		t.Fatalf("write xdg config: %v", err)
+	}
+
+	t.Setenv("TODO_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", xdgConfigDir)
+	dbPath := filepath.Join(tmpDir, "custom.db")
+
+	cfgOut := mustRunCLI(t, dbPath, "config")
+	if !strings.Contains(cfgOut, "loaded from file") || !strings.Contains(cfgOut, "in_progress") || !strings.Contains(cfgOut, "critical") {
+		t.Errorf("unexpected todo config output:\n%s", cfgOut)
+	}
+
+	mustRunCLI(t, dbPath, "add", "Migrate cluster", "--priority", "crit", "--status", "in_progress")
+	mustRunCLI(t, dbPath, "add", "Review PR", "--priority", "high")
+	mustRunCLI(t, dbPath, "status", "2", "blocked")
+	mustRunCLI(t, dbPath, "update", "2", "--status", "archived")
+
+	listOut := mustRunCLI(t, dbPath, "list")
+	if !strings.Contains(listOut, "[~] #1 Migrate cluster (in_progress) (critical)") {
+		t.Errorf("expected custom status symbol and priority in list:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "[A] #2 Review PR (high)") {
+		t.Errorf("expected archived status symbol in list:\n%s", listOut)
+	}
+
+	inProgOut := mustRunCLI(t, dbPath, "list", "--status", "in_progress")
+	if !strings.Contains(inProgOut, "#1 Migrate cluster") || strings.Contains(inProgOut, "#2 Review PR") {
+		t.Errorf("unexpected --status in_progress filter output:\n%s", inProgOut)
+	}
+
+	// Explicit --config flag overrides XDG_CONFIG_HOME.
+	altCfg := filepath.Join(tmpDir, "alt.json")
+	if err := os.WriteFile(altCfg, []byte(`{"default_child_mode": "list"}`), 0644); err != nil {
+		t.Fatalf("write alt config: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	code := cli.Run([]string{"--db", dbPath, "--config", altCfg, "add", "Alt Root"}, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "(mode: list)") {
+		t.Fatalf("explicit --config add failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }

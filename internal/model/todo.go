@@ -67,6 +67,7 @@ type CreateInput struct {
 	ChildMode   string
 	Position    *int
 	Priority    int
+	Status      string
 	Deadline    *time.Time
 }
 
@@ -79,6 +80,7 @@ type UpdateInput struct {
 	ParentID    *int64
 	Position    *int
 	Priority    *int
+	Status      *string
 	SetDeadline bool
 	Deadline    *time.Time
 }

@@ -3,12 +3,14 @@ package store_test
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 
+	"todo/internal/config"
 	"todo/internal/model"
 	"todo/internal/store"
 )
@@ -519,5 +521,101 @@ func TestDeadlineAndLegacyMigration(t *testing.T) {
 	withDue, err := migrated.Update(1, model.UpdateInput{SetDeadline: true, Deadline: &due})
 	if err != nil || withDue.Deadline == nil || !withDue.Deadline.Equal(due) {
 		t.Fatalf("update deadline after migration: %+v err=%v", withDue, err)
+	}
+}
+
+func TestConfigIntegrationAndDropStatusCheckMigration(t *testing.T) {
+	// Seed a legacy DB that has CHECK (status IN ('open', 'done')) plus parent/child and notes.
+	dbPath := filepath.Join(t.TempDir(), "legacy_check.db")
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		PRAGMA foreign_keys = ON;
+		CREATE TABLE todos (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			topic TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			parent_id INTEGER NULL REFERENCES todos(id) ON DELETE CASCADE,
+			child_mode TEXT NOT NULL DEFAULT 'set' CHECK (child_mode IN ('list', 'set')),
+			position INTEGER NOT NULL DEFAULT 0,
+			priority INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+			deadline TEXT NULL,
+			completed_at TEXT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			deleted_at TEXT NULL
+		);
+		CREATE TABLE notes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			todo_id INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+			content TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		INSERT INTO todos (id, topic, created_at, updated_at) VALUES (1, 'Parent', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+		INSERT INTO todos (id, topic, parent_id, created_at, updated_at) VALUES (2, 'Child', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+		INSERT INTO notes (todo_id, content, created_at) VALUES (1, 'Preserved note', '2026-01-01T00:00:00Z');
+	`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"default_status": "open",
+		"done_status": "archived",
+		"statuses": [
+			{"name": "open", "symbol": "[ ]", "done": false},
+			{"name": "in_progress", "symbol": "[~]", "done": false},
+			{"name": "archived", "symbol": "[A]", "done": true}
+		],
+		"priorities": [
+			{"value": 0, "name": "none"},
+			{"value": 4, "name": "critical"}
+		]
+	}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	loadedCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	st, err := store.OpenWithConfig(dbPath, loadedCfg)
+	if err != nil {
+		t.Fatalf("OpenWithConfig: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Existing rows & notes preserved.
+	p, err := st.Get(1)
+	if err != nil || p.Topic != "Parent" {
+		t.Fatalf("parent lost after migration: %+v err=%v", p, err)
+	}
+	notes, err := st.ListNotes(1)
+	if err != nil || len(notes) != 1 || notes[0].Content != "Preserved note" {
+		t.Fatalf("notes lost after migration: %+v err=%v", notes, err)
+	}
+
+	// Custom status and custom priority work now that CHECK constraint is removed.
+	created, err := st.Create(model.CreateInput{
+		Topic:    "Incident",
+		Status:   "in_progress",
+		Priority: 4,
+	})
+	if err != nil {
+		t.Fatalf("create with custom status/priority: %v", err)
+	}
+	if created.Status != "in_progress" || created.Priority != 4 || created.CompletedAt != nil {
+		t.Fatalf("unexpected created todo: %+v", created)
+	}
+
+	doneTodo, changed, err := st.MarkDone(created.ID)
+	if err != nil || !changed || doneTodo.Status != "archived" || doneTodo.CompletedAt == nil {
+		t.Fatalf("MarkDone with custom done_status: todo=%+v changed=%v err=%v", doneTodo, changed, err)
 	}
 }

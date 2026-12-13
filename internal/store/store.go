@@ -11,6 +11,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 
+	"todo/internal/config"
 	"todo/internal/model"
 )
 
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS todos (
 	child_mode TEXT NOT NULL DEFAULT 'set' CHECK (child_mode IN ('list', 'set')),
 	position INTEGER NOT NULL DEFAULT 0,
 	priority INTEGER NOT NULL DEFAULT 0,
-	status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+	status TEXT NOT NULL DEFAULT 'open',
 	deadline TEXT NULL,
 	completed_at TEXT NULL,
 	created_at TEXT NOT NULL,
@@ -58,11 +59,20 @@ END;
 
 // Store manages persistence of todos and notes in SQLite.
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	cfg *config.Config
 }
 
-// Open opens (or creates) a SQLite database at dbPath and runs schema migrations.
+// Open opens (or creates) a SQLite database at dbPath using default configuration.
 func Open(dbPath string) (*Store, error) {
+	return OpenWithConfig(dbPath, nil)
+}
+
+// OpenWithConfig opens (or creates) a SQLite database at dbPath with the given config.
+func OpenWithConfig(dbPath string, cfg *config.Config) (*Store, error) {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	isMemory := dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:")
 	if !isMemory {
 		dir := filepath.Dir(dbPath)
@@ -99,7 +109,7 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, cfg: cfg}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -133,7 +143,80 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("add deadline column: %w", err)
 		}
 	}
+	if err := s.dropStatusCheckConstraintIfNeeded(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) dropStatusCheckConstraintIfNeeded() error {
+	var tableSQL string
+	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'todos'`).Scan(&tableSQL)
+	if err != nil {
+		return fmt.Errorf("inspect todos schema: %w", err)
+	}
+	upper := strings.ToUpper(tableSQL)
+	if !strings.Contains(upper, "CHECK (STATUS IN") && !strings.Contains(upper, "CHECK(STATUS IN") {
+		return nil
+	}
+
+	if _, err := s.db.Exec(`PRAGMA foreign_keys = OFF;`); err != nil {
+		return fmt.Errorf("disable foreign keys for migration: %w", err)
+	}
+	defer func() {
+		_, _ = s.db.Exec(`PRAGMA foreign_keys = ON;`)
+	}()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`CREATE TABLE todos_new (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			topic TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			parent_id INTEGER NULL REFERENCES todos(id) ON DELETE CASCADE,
+			child_mode TEXT NOT NULL DEFAULT 'set' CHECK (child_mode IN ('list', 'set')),
+			position INTEGER NOT NULL DEFAULT 0,
+			priority INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'open',
+			deadline TEXT NULL,
+			completed_at TEXT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			deleted_at TEXT NULL
+		)`,
+		`INSERT INTO todos_new (id, topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at, deleted_at)
+		 SELECT id, topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at, deleted_at FROM todos`,
+		`DROP TABLE todos`,
+		`ALTER TABLE todos_new RENAME TO todos`,
+		`CREATE INDEX IF NOT EXISTS idx_todos_parent_id ON todos(parent_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_todos_deleted_at ON todos(deleted_at)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("rebuild todos table: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit todos table migration: %w", err)
+	}
+
+	if _, err := s.db.Exec(`PRAGMA foreign_keys = ON;`); err != nil {
+		return fmt.Errorf("re-enable foreign keys: %w", err)
+	}
+	rows, err := s.db.Query(`PRAGMA foreign_key_check;`)
+	if err != nil {
+		return fmt.Errorf("foreign_key_check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return fmt.Errorf("foreign key check failed after todos table migration")
+	}
+	return rows.Err()
 }
 
 func (s *Store) hasColumn(table, column string) (bool, error) {
@@ -255,13 +338,20 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 	}
 	mode := strings.TrimSpace(in.ChildMode)
 	if mode == "" {
-		mode = model.ChildModeSet
+		mode = s.cfg.DefaultChildMode()
 	}
 	if err := model.ValidateChildMode(mode); err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
 	}
-	if in.Priority < model.PriorityNone || in.Priority > model.PriorityHigh {
-		return nil, fmt.Errorf("%w: priority must be between 0 and 3", ErrInvalidInput)
+	if !s.cfg.ValidPriorityValue(in.Priority) {
+		return nil, fmt.Errorf("%w: invalid priority %d", ErrInvalidInput, in.Priority)
+	}
+	status := strings.ToLower(strings.TrimSpace(in.Status))
+	if status == "" {
+		status = s.cfg.DefaultStatus()
+	}
+	if err := s.cfg.ValidateStatus(status); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
 	}
 
 	tx, err := s.db.Begin()
@@ -317,11 +407,15 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 	if in.Deadline != nil {
 		deadlineVal = formatTime(*in.Deadline)
 	}
+	var completedVal interface{}
+	if s.cfg.IsDoneStatus(status) {
+		completedVal = nowStr
+	}
 
 	res, err := tx.Exec(
-		`INSERT INTO todos (topic, description, parent_id, child_mode, position, priority, status, deadline, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		topic, in.Description, parentVal, mode, pos, in.Priority, model.StatusOpen, deadlineVal, nowStr, nowStr,
+		`INSERT INTO todos (topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		topic, in.Description, parentVal, mode, pos, in.Priority, status, deadlineVal, completedVal, nowStr, nowStr,
 	)
 	if err != nil {
 		return nil, err
@@ -431,10 +525,25 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 		todo.Description = *in.Description
 	}
 	if in.Priority != nil {
-		if *in.Priority < model.PriorityNone || *in.Priority > model.PriorityHigh {
-			return nil, fmt.Errorf("%w: priority must be between 0 and 3", ErrInvalidInput)
+		if !s.cfg.ValidPriorityValue(*in.Priority) {
+			return nil, fmt.Errorf("%w: invalid priority %d", ErrInvalidInput, *in.Priority)
 		}
 		todo.Priority = *in.Priority
+	}
+	if in.Status != nil {
+		status := strings.ToLower(strings.TrimSpace(*in.Status))
+		if err := s.cfg.ValidateStatus(status); err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		}
+		todo.Status = status
+		if s.cfg.IsDoneStatus(status) {
+			if todo.CompletedAt == nil {
+				now := time.Now().UTC()
+				todo.CompletedAt = &now
+			}
+		} else {
+			todo.CompletedAt = nil
+		}
 	}
 	if in.SetDeadline {
 		todo.Deadline = in.Deadline
@@ -564,9 +673,13 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 	if todo.Deadline != nil {
 		deadlineVal = formatTime(*todo.Deadline)
 	}
+	var completedVal interface{}
+	if todo.CompletedAt != nil {
+		completedVal = formatTime(*todo.CompletedAt)
+	}
 	if _, err := tx.Exec(
-		`UPDATE todos SET topic = ?, description = ?, parent_id = ?, child_mode = ?, position = ?, priority = ?, deadline = ?, updated_at = ? WHERE id = ?`,
-		todo.Topic, todo.Description, parentVal, todo.ChildMode, todo.Position, todo.Priority, deadlineVal, nowStr, id,
+		`UPDATE todos SET topic = ?, description = ?, parent_id = ?, child_mode = ?, position = ?, priority = ?, status = ?, deadline = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
+		todo.Topic, todo.Description, parentVal, todo.ChildMode, todo.Position, todo.Priority, todo.Status, deadlineVal, completedVal, nowStr, id,
 	); err != nil {
 		return nil, err
 	}
@@ -596,14 +709,14 @@ func (s *Store) MarkDone(id int64) (*model.Todo, bool, error) {
 	if todo.DeletedAt != nil {
 		return nil, false, ErrDeleted
 	}
-	if todo.Status == model.StatusDone {
+	if s.cfg.IsDoneStatus(todo.Status) {
 		return todo, false, nil
 	}
 
 	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.Exec(
 		`UPDATE todos SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
-		model.StatusDone, nowStr, nowStr, id,
+		s.cfg.DoneStatus(), nowStr, nowStr, id,
 	); err != nil {
 		return nil, false, err
 	}
@@ -633,14 +746,15 @@ func (s *Store) Reopen(id int64) (*model.Todo, bool, error) {
 	if todo.DeletedAt != nil {
 		return nil, false, ErrDeleted
 	}
-	if todo.Status == model.StatusOpen {
+	targetStatus := s.cfg.DefaultStatus()
+	if !s.cfg.IsDoneStatus(todo.Status) && todo.Status == targetStatus {
 		return todo, false, nil
 	}
 
 	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.Exec(
 		`UPDATE todos SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?`,
-		model.StatusOpen, nowStr, id,
+		targetStatus, nowStr, id,
 	); err != nil {
 		return nil, false, err
 	}
