@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,9 +27,28 @@ var openTTY = func() (io.ReadCloser, error) {
 
 // PickerOption represents a selectable item in an interactive picker.
 type PickerOption struct {
-	ID    int64
-	Label string
+	ID      int64
+	Label   string
+	Preview string
 }
+
+type fzfRequest struct {
+	Prompt     string
+	Header     string
+	Options    []PickerOption
+	ExpectKeys []string
+	Height     string
+}
+
+type fzfResult struct {
+	Key       string
+	OptionIdx int
+	Used      bool
+	Cancelled bool
+}
+
+// runFzf executes a single fzf selection step. Tests may override this hook.
+var runFzf = runFzfExec
 
 type prompter struct {
 	reader *bufio.Reader
@@ -223,21 +243,82 @@ func (p *prompter) pickOption(title string, options []PickerOption, defaultIdx i
 }
 
 func (p *prompter) pickWithFzf(title string, options []PickerOption) (PickerOption, bool, error) {
+	res := runFzf(fzfRequest{
+		Prompt:  title + ": ",
+		Options: options,
+		Height:  "40%",
+	})
+	if !res.Used {
+		return PickerOption{}, false, nil
+	}
+	if res.Cancelled || res.OptionIdx < 0 || res.OptionIdx >= len(options) {
+		return PickerOption{}, true, errCancelled
+	}
+	return options[res.OptionIdx], true, nil
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func runFzfExec(req fzfRequest) fzfResult {
+	if len(req.Options) == 0 {
+		return fzfResult{Used: true, Cancelled: true, OptionIdx: -1}
+	}
+
 	var input bytes.Buffer
-	for i, opt := range options {
+	hasPreview := false
+	for i, opt := range req.Options {
 		cleanLabel := strings.ReplaceAll(opt.Label, "\t", " ")
 		cleanLabel = strings.ReplaceAll(cleanLabel, "\n", " ")
 		fmt.Fprintf(&input, "%d\t%s\n", i, cleanLabel)
+		if opt.Preview != "" {
+			hasPreview = true
+		}
 	}
 
-	cmd := exec.Command("fzf",
-		"--prompt="+title+": ",
-		"--height=40%",
-		"--reverse",
+	var previewDir string
+	if hasPreview {
+		dir, err := os.MkdirTemp("", "todo-fzf-preview-*")
+		if err == nil {
+			previewDir = dir
+			defer os.RemoveAll(previewDir)
+			for i, opt := range req.Options {
+				previewPath := filepath.Join(previewDir, strconv.Itoa(i))
+				_ = os.WriteFile(previewPath, []byte(opt.Preview), 0o600)
+			}
+		} else {
+			hasPreview = false
+		}
+	}
+
+	height := req.Height
+	if height == "" {
+		height = "70%"
+	}
+	args := []string{
+		"--prompt=" + req.Prompt,
+		"--height=" + height,
+		"--layout=reverse",
 		"--border",
 		"--delimiter=\t",
 		"--with-nth=2..",
-	)
+		"--ansi",
+	}
+	if req.Header != "" {
+		args = append(args, "--header="+req.Header)
+	}
+	if len(req.ExpectKeys) > 0 {
+		args = append(args, "--expect="+strings.Join(req.ExpectKeys, ","))
+	}
+	if hasPreview {
+		args = append(args,
+			"--preview=cat "+shellSingleQuote(previewDir)+"/{1}",
+			"--preview-window=top:45%:wrap:border-bottom",
+		)
+	}
+
+	cmd := exec.Command("fzf", args...)
 	cmd.Stdin = &input
 	cmd.Stderr = os.Stderr
 
@@ -247,26 +328,51 @@ func (p *prompter) pickWithFzf(title string, options []PickerOption) (PickerOpti
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 130 || exitErr.ExitCode() == 1) {
-			return PickerOption{}, true, errCancelled
+			return fzfResult{Used: true, Cancelled: true, OptionIdx: -1}
 		}
 		// Could not execute fzf cleanly; fall back to pure Go filter-and-pick.
-		return PickerOption{}, false, nil
+		return fzfResult{Used: false, OptionIdx: -1}
 	}
 
-	selected := strings.TrimSpace(out.String())
+	raw := strings.TrimRight(out.String(), "\r\n")
+	if len(req.ExpectKeys) > 0 {
+		lines := strings.Split(raw, "\n")
+		key := strings.TrimSpace(lines[0])
+		if len(lines) < 2 || strings.TrimSpace(lines[1]) == "" {
+			if key == "" {
+				return fzfResult{Used: true, Cancelled: true, OptionIdx: -1}
+			}
+			return fzfResult{Used: true, Key: key, OptionIdx: -1}
+		}
+		idx, ok := parseFzfIndex(lines[1], len(req.Options))
+		if !ok {
+			return fzfResult{Used: false, OptionIdx: -1}
+		}
+		return fzfResult{Used: true, Key: key, OptionIdx: idx}
+	}
+
+	selected := strings.TrimSpace(raw)
 	if selected == "" {
-		return PickerOption{}, true, errCancelled
+		return fzfResult{Used: true, Cancelled: true, OptionIdx: -1}
 	}
-	tabIdx := strings.IndexByte(selected, '\t')
-	idxStr := selected
+	idx, ok := parseFzfIndex(selected, len(req.Options))
+	if !ok {
+		return fzfResult{Used: false, OptionIdx: -1}
+	}
+	return fzfResult{Used: true, OptionIdx: idx}
+}
+
+func parseFzfIndex(line string, total int) (int, bool) {
+	tabIdx := strings.IndexByte(line, '\t')
+	idxStr := line
 	if tabIdx >= 0 {
-		idxStr = selected[:tabIdx]
+		idxStr = line[:tabIdx]
 	}
-	idx, err := strconv.Atoi(idxStr)
-	if err != nil || idx < 0 || idx >= len(options) {
-		return PickerOption{}, false, nil
+	idx, err := strconv.Atoi(strings.TrimSpace(idxStr))
+	if err != nil || idx < 0 || idx >= total {
+		return -1, false
 	}
-	return options[idx], true, nil
+	return idx, true
 }
 
 func (p *prompter) pickWithFilter(title string, options []PickerOption, defaultIdx int) (PickerOption, error) {

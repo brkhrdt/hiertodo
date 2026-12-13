@@ -426,29 +426,31 @@ func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout 
 	if err != nil {
 		return err
 	}
-	sortTodoSlice(todos, model.ChildModeSet)
 
 	var parentID *int64
 	var selectedParent *model.Todo
 	if len(todos) > 0 {
-		options := make([]PickerOption, 0, len(todos)+1)
-		options = append(options, PickerOption{ID: 0, Label: "(none - top-level root)"})
-		byID := make(map[int64]*model.Todo, len(todos))
-		for _, t := range todos {
-			byID[t.ID] = t
-			options = append(options, PickerOption{
-				ID:    t.ID,
-				Label: fmt.Sprintf("#%d %s [%s]", t.ID, t.Topic, t.ChildMode),
-			})
-		}
-		chosen, err := p.pickOption("Select parent todo", options, 0)
+		chosen, err := pickTodoFromSlice(p, cfg, "Select parent todo", todos, todoPickerConfig{
+			IncludeRootOption: true,
+			ShowNewChildHint:  true,
+			ShowModeInRow:     true,
+			DefaultRoot:       true,
+		})
 		if err != nil {
 			return err
 		}
-		if chosen.ID > 0 {
+		if chosen != nil {
 			pid := chosen.ID
 			parentID = &pid
-			selectedParent = byID[pid]
+			selectedParent = chosen
+		}
+		if p.useFzf {
+			if selectedParent == nil {
+				fmt.Fprintln(p.out, "Parent: (top-level root)")
+			} else {
+				byID, _, _ := buildTodoTree(todos)
+				fmt.Fprintf(p.out, "Parent: %s [%s]\n", formatAncestorPath(selectedParent, byID), selectedParent.ChildMode)
+			}
 		}
 	}
 
@@ -518,30 +520,9 @@ func pickTodo(st *store.Store, cfg *config.Config, p *prompter, title string, fi
 	if err != nil {
 		return nil, err
 	}
-	sortTodoSlice(todos, model.ChildModeSet)
-
-	var options []PickerOption
-	byID := make(map[int64]*model.Todo, len(todos))
-	for _, t := range todos {
-		if pred != nil && !pred(t) {
-			continue
-		}
-		byID[t.ID] = t
-		label := fmt.Sprintf("#%d %s %s", t.ID, cfg.StatusSymbol(t.Status), t.Topic)
-		if t.DeletedAt != nil {
-			label += " [deleted]"
-		}
-		options = append(options, PickerOption{ID: t.ID, Label: label})
-	}
-	if len(options) == 0 {
-		return nil, fmt.Errorf("no matching todos available")
-	}
-
-	chosen, err := p.pickOption(title, options, -1)
-	if err != nil {
-		return nil, err
-	}
-	return byID[chosen.ID], nil
+	return pickTodoFromSlice(p, cfg, title, todos, todoPickerConfig{
+		Selectable: pred,
+	})
 }
 
 func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
@@ -1376,23 +1357,20 @@ func runUpdateInteractive(st *store.Store, cfg *config.Config, p *prompter, id i
 		if err != nil {
 			return err
 		}
-		sortTodoSlice(todos, model.ChildModeSet)
-		options := []PickerOption{{ID: 0, Label: "(none - top-level root)"}}
-		for _, t := range todos {
-			if t.ID == todo.ID {
-				continue
-			}
-			options = append(options, PickerOption{
-				ID:    t.ID,
-				Label: fmt.Sprintf("#%d %s [%s]", t.ID, t.Topic, t.ChildMode),
-			})
-		}
-		chosen, err := p.pickOption("Select new parent", options, 0)
+		chosen, err := pickTodoFromSlice(p, cfg, "Select new parent", todos, todoPickerConfig{
+			IncludeRootOption: true,
+			ShowNewChildHint:  true,
+			ShowModeInRow:     true,
+			DefaultRoot:       true,
+			Selectable: func(t *model.Todo) bool {
+				return t.ID != todo.ID
+			},
+		})
 		if err != nil {
 			return err
 		}
 		in.SetParent = true
-		if chosen.ID == 0 {
+		if chosen == nil {
 			in.ParentID = nil
 			effParentID = nil
 		} else {
