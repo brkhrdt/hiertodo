@@ -466,21 +466,38 @@ func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo
 func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, prefix string) {
 	children := childrenMap[parent.ID]
 	for i, child := range children {
+		isFirst := i == 0
 		isLast := i == len(children)-1
-		connector := "├── "
-		nextPrefix := prefix + "│   "
-		if isLast {
-			connector = "└── "
-			nextPrefix = prefix + "    "
-		}
 
-		itemPrefix := "- "
+		var connector, nextPrefix, itemPrefix string
 		if parent.ChildMode == model.ChildModeList {
+			if len(children) == 1 {
+				connector = "└── "
+				nextPrefix = prefix + "    "
+			} else if isFirst {
+				connector = "└─┬ "
+				nextPrefix = prefix + "  │ "
+			} else if isLast {
+				connector = "  └ "
+				nextPrefix = prefix + "    "
+			} else {
+				connector = "  │ "
+				nextPrefix = prefix + "  │ "
+			}
+
 			pos := child.Position
 			if pos <= 0 {
 				pos = i + 1
 			}
 			itemPrefix = fmt.Sprintf("%d. ", pos)
+		} else {
+			connector = "├── "
+			nextPrefix = prefix + "│   "
+			if isLast {
+				connector = "└── "
+				nextPrefix = prefix + "    "
+			}
+			itemPrefix = "- "
 		}
 
 		hasGrandchildren := len(childrenMap[child.ID]) > 0

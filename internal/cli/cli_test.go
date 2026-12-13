@@ -51,9 +51,9 @@ func TestCLIFullWorkflow(t *testing.T) {
 	treeOut := mustRunCLI(t, dbPath, "list")
 	for _, want := range []string{
 		"[ ] #1 Launch App [list] (high)",
-		"├── 1. [x] #2 Write specs",
-		"├── 2. [ ] #4 Run tests",
-		"└── 3. [ ] #3 Deploy [set]",
+		"└─┬ 1. [x] #2 Write specs",
+		"  │ 2. [ ] #4 Run tests",
+		"  └ 3. [ ] #3 Deploy [set]",
 		"    ├── - [ ] #5 Check DNS",
 		"    └── - [ ] #6 Verify TLS",
 	} {
@@ -157,5 +157,56 @@ func TestCLIErrors(t *testing.T) {
 	}
 	if code, _, errOut := runCLI(t, dbPath, "show", "1"); code == 0 || !strings.Contains(errOut, "soft-deleted") {
 		t.Errorf("expected error inspecting soft-deleted item without --deleted, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestListVsSetTreeConnectors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tree.db")
+
+	// Single-item list: #1 -> #2
+	mustRunCLI(t, dbPath, "add", "Single List", "--mode", "list")
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Only Step")
+
+	// Multi-item list with nested set under first, middle, and last items,
+	// plus nested list inside list and set.
+	mustRunCLI(t, dbPath, "add", "Multi List", "--mode", "list") // #3
+	mustRunCLI(t, dbPath, "add", "-p", "3", "Step One", "--mode", "set")    // #4
+	mustRunCLI(t, dbPath, "add", "-p", "3", "Step Two", "--mode", "list")   // #5
+	mustRunCLI(t, dbPath, "add", "-p", "3", "Step Three", "--mode", "set")  // #6
+	mustRunCLI(t, dbPath, "add", "-p", "4", "Sub A")                        // #7
+	mustRunCLI(t, dbPath, "add", "-p", "4", "Sub B")                        // #8
+	mustRunCLI(t, dbPath, "add", "-p", "5", "Substep 1")                    // #9
+	mustRunCLI(t, dbPath, "add", "-p", "5", "Substep 2")                    // #10
+	mustRunCLI(t, dbPath, "add", "-p", "6", "Tail Sub")                     // #11
+
+	// Set parent containing a nested list
+	mustRunCLI(t, dbPath, "add", "Set Root", "--mode", "set")               // #12
+	mustRunCLI(t, dbPath, "add", "-p", "12", "Nested List", "--mode", "list") // #13
+	mustRunCLI(t, dbPath, "add", "-p", "13", "Item A")                        // #14
+	mustRunCLI(t, dbPath, "add", "-p", "13", "Item B")                        // #15
+	mustRunCLI(t, dbPath, "add", "-p", "12", "Sibling Set Item")              // #16
+
+	got := mustRunCLI(t, dbPath, "list")
+	want := strings.Join([]string{
+		"[ ] #1 Single List [list]",
+		"└── 1. [ ] #2 Only Step",
+		"[ ] #3 Multi List [list]",
+		"└─┬ 1. [ ] #4 Step One [set]",
+		"  │ ├── - [ ] #7 Sub A",
+		"  │ └── - [ ] #8 Sub B",
+		"  │ 2. [ ] #5 Step Two [list]",
+		"  │ └─┬ 1. [ ] #9 Substep 1",
+		"  │   └ 2. [ ] #10 Substep 2",
+		"  └ 3. [ ] #6 Step Three [set]",
+		"    └── - [ ] #11 Tail Sub",
+		"[ ] #12 Set Root [set]",
+		"├── - [ ] #13 Nested List [list]",
+		"│   └─┬ 1. [ ] #14 Item A",
+		"│     └ 2. [ ] #15 Item B",
+		"└── - [ ] #16 Sibling Set Item",
+	}, "\n") + "\n"
+
+	if got != want {
+		t.Fatalf("tree output mismatch.\nGot:\n%s\nWant:\n%s", got, want)
 	}
 }
