@@ -723,6 +723,103 @@ func (s *Store) NoteSummaries() (map[int64]model.NoteSummary, error) {
 	return summaries, nil
 }
 
+func escapeLikePattern(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(q) + "%"
+}
+
+func deleteFilterClause(alias string, filter model.ListFilter) string {
+	col := "deleted_at"
+	if alias != "" {
+		col = alias + ".deleted_at"
+	}
+	if filter.OnlyDeleted {
+		return col + " IS NOT NULL"
+	}
+	if !filter.IncludeDeleted {
+		return col + " IS NULL"
+	}
+	return ""
+}
+
+// Search finds todos matching query across topic, description, and notes.
+func (s *Store) Search(query string, filter model.ListFilter) (map[int64]*model.SearchMatch, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: search query cannot be empty", ErrInvalidInput)
+	}
+
+	pattern := escapeLikePattern(trimmed)
+	qLower := strings.ToLower(trimmed)
+	matches := make(map[int64]*model.SearchMatch)
+
+	ensureMatch := func(todoID int64) *model.SearchMatch {
+		if m, ok := matches[todoID]; ok {
+			return m
+		}
+		m := &model.SearchMatch{TodoID: todoID}
+		matches[todoID] = m
+		return m
+	}
+
+	todoQuery := `SELECT id, topic, description FROM todos WHERE (LOWER(topic) LIKE LOWER(?) ESCAPE '\' OR LOWER(description) LIKE LOWER(?) ESCAPE '\')`
+	if clause := deleteFilterClause("", filter); clause != "" {
+		todoQuery += " AND " + clause
+	}
+	rows, err := s.db.Query(todoQuery, pattern, pattern)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		var topic, desc string
+		if err := rows.Scan(&id, &topic, &desc); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		m := ensureMatch(id)
+		m.MatchedTopic = strings.Contains(strings.ToLower(topic), qLower)
+		m.MatchedDescription = strings.Contains(strings.ToLower(desc), qLower)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	noteQuery := `SELECT n.id, n.todo_id, n.content, n.created_at FROM notes n JOIN todos t ON t.id = n.todo_id WHERE LOWER(n.content) LIKE LOWER(?) ESCAPE '\'`
+	if clause := deleteFilterClause("t", filter); clause != "" {
+		noteQuery += " AND " + clause
+	}
+	noteQuery += " ORDER BY n.id ASC"
+
+	noteRows, err := s.db.Query(noteQuery, pattern)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = noteRows.Close() }()
+
+	for noteRows.Next() {
+		var n model.Note
+		var createdStr string
+		if err := noteRows.Scan(&n.ID, &n.TodoID, &n.Content, &createdStr); err != nil {
+			return nil, err
+		}
+		createdAt, err := parseTime(createdStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse note created_at: %w", err)
+		}
+		n.CreatedAt = createdAt
+		m := ensureMatch(n.TodoID)
+		m.MatchedNotes = append(m.MatchedNotes, &n)
+	}
+	if err := noteRows.Err(); err != nil {
+		return nil, err
+	}
+
+	return matches, nil
+}
+
 // SoftDelete marks a todo and all of its active descendants as soft-deleted.
 // Returns the total number of items soft-deleted.
 func (s *Store) SoftDelete(id int64) (int, error) {

@@ -62,6 +62,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		err = runAdd(st, cmdArgs, stdout, stderr)
 	case "list", "ls", "tree":
 		err = runList(st, cmdArgs, stdout, stderr)
+	case "search", "find":
+		err = runSearch(st, cmdArgs, stdout, stderr)
 	case "show", "inspect", "get":
 		err = runShow(st, cmdArgs, stdout, stderr)
 	case "update", "edit":
@@ -112,6 +114,7 @@ Usage:
 Commands:
   add         Create a new todo (root or child under a parent)
   list        Display todos as a hierarchy (aliases: ls, tree)
+  search      Search todos across topics, descriptions, and notes (alias: find)
   show        Inspect full details, children, and notes of a todo (aliases: inspect, get)
   update      Update topic, description, child mode, parent, order, or priority (alias: edit)
   done        Mark a todo as done (alias: complete)
@@ -133,7 +136,9 @@ func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
 	case "add":
 		_ = newAddFlagSet(stdout, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "list", "ls", "tree":
-		_ = newListFlagSet(stdout, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newListFlagSet(stdout, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "search", "find":
+		_ = newSearchFlagSet(stdout, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
 		_ = newShowFlagSet(stdout, nil).Parse([]string{"--help"})
 	case "update", "edit":
@@ -320,8 +325,33 @@ func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func newListFlagSet(out io.Writer, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+func newListFlagSet(out io.Writer, parentID *int64, status, search *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
 	fs := newFlagSet("list", out, "Usage: todo list [options]")
+	if parentID == nil {
+		parentID = new(int64)
+	}
+	if status == nil {
+		status = new(string)
+	}
+	if search == nil {
+		search = new(string)
+	}
+	if includeDeleted == nil {
+		includeDeleted = new(bool)
+	}
+	if onlyDeleted == nil {
+		onlyDeleted = new(bool)
+	}
+	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
+	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
+	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
+	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
+	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
+	return fs
+}
+
+func newSearchFlagSet(out io.Writer, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+	fs := newFlagSet("search", out, "Usage: todo search [options] <query...>")
 	if parentID == nil {
 		parentID = new(int64)
 	}
@@ -334,43 +364,14 @@ func newListFlagSet(out io.Writer, parentID *int64, status *string, includeDelet
 	if onlyDeleted == nil {
 		onlyDeleted = new(bool)
 	}
-	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
+	fs.Int64Var(parentID, "parent", 0, "search within subtree rooted at parent ID")
 	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	return fs
 }
 
-func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
-	var parentID int64
-	var status string
-	var includeDeleted, onlyDeleted bool
-	fs := newListFlagSet(stderr, &parentID, &status, &includeDeleted, &onlyDeleted)
-
-	visited, err := parseFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
-	}
-
-	status = strings.ToLower(strings.TrimSpace(status))
-	if status != "all" {
-		if err := model.ValidateStatus(status); err != nil {
-			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
-		}
-	}
-
-	filter := model.ListFilter{
-		IncludeDeleted: includeDeleted,
-		OnlyDeleted:    onlyDeleted,
-	}
-	todos, err := st.List(filter)
-	if err != nil {
-		return err
-	}
-
+func buildTodoTree(todos []*model.Todo) (map[int64]*model.Todo, map[int64][]*model.Todo, []*model.Todo) {
 	byID := make(map[int64]*model.Todo, len(todos))
 	for _, t := range todos {
 		byID[t.ID] = t
@@ -397,6 +398,40 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		sortTodoSlice(children, parentMode)
 		childrenMap[pid] = children
 	}
+	return byID, childrenMap, roots
+}
+
+func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var parentID int64
+	var status, searchQuery string
+	var includeDeleted, onlyDeleted bool
+	fs := newListFlagSet(stderr, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted)
+
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "all" {
+		if err := model.ValidateStatus(status); err != nil {
+			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
+		}
+	}
+
+	filter := model.ListFilter{
+		IncludeDeleted: includeDeleted,
+		OnlyDeleted:    onlyDeleted,
+	}
+	todos, err := st.List(filter)
+	if err != nil {
+		return err
+	}
+
+	byID, childrenMap, roots := buildTodoTree(todos)
 
 	if visited["parent"] {
 		if parentID <= 0 {
@@ -412,8 +447,23 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		roots = []*model.Todo{root}
 	}
 
+	if visited["search"] && strings.TrimSpace(searchQuery) == "" {
+		return fmt.Errorf("search query cannot be empty")
+	}
+	if strings.TrimSpace(searchQuery) != "" {
+		matches, err := st.Search(searchQuery, filter)
+		if err != nil {
+			return err
+		}
+		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
+			return matches[t.ID] != nil
+		})
+	}
+
 	if status != "all" {
-		roots = filterTreeByStatus(roots, childrenMap, status)
+		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
+			return t.Status == status
+		})
 	}
 
 	if len(roots) == 0 {
@@ -434,7 +484,89 @@ func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
 		}
 		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0, ns)
 		fmt.Fprintln(stdout, line)
-		renderChildren(stdout, r, childrenMap, noteSummaries, "")
+		renderChildren(stdout, r, childrenMap, noteSummaries, nil, "", "")
+	}
+	return nil
+}
+
+func runSearch(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var parentID int64
+	var status string
+	var includeDeleted, onlyDeleted bool
+	fs := newSearchFlagSet(stderr, &parentID, &status, &includeDeleted, &onlyDeleted)
+
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if query == "" {
+		return fmt.Errorf("usage: todo search [options] <query...>")
+	}
+
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "all" {
+		if err := model.ValidateStatus(status); err != nil {
+			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
+		}
+	}
+
+	filter := model.ListFilter{
+		IncludeDeleted: includeDeleted,
+		OnlyDeleted:    onlyDeleted,
+	}
+	matches, err := st.Search(query, filter)
+	if err != nil {
+		return err
+	}
+
+	todos, err := st.List(filter)
+	if err != nil {
+		return err
+	}
+	byID, childrenMap, roots := buildTodoTree(todos)
+
+	if visited["parent"] {
+		if parentID <= 0 {
+			return fmt.Errorf("parent id must be a positive integer")
+		}
+		root, ok := byID[parentID]
+		if !ok {
+			if _, err := st.Get(parentID); err != nil {
+				return err
+			}
+			return fmt.Errorf("todo #%d is not visible with the current delete filter", parentID)
+		}
+		roots = []*model.Todo{root}
+	}
+
+	roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
+		if matches[t.ID] == nil {
+			return false
+		}
+		return status == "all" || t.Status == status
+	})
+
+	if len(roots) == 0 {
+		fmt.Fprintln(stdout, "No matching todos found.")
+		return nil
+	}
+
+	noteSummaries, err := st.NoteSummaries()
+	if err != nil {
+		return err
+	}
+
+	for _, r := range roots {
+		var ns *model.NoteSummary
+		if summary, ok := noteSummaries[r.ID]; ok {
+			s := summary
+			ns = &s
+		}
+		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0, ns)
+		fmt.Fprintln(stdout, line)
+		printMatchContext(stdout, r, matches[r.ID], query, "  ")
+		renderChildren(stdout, r, childrenMap, noteSummaries, matches, query, "")
 	}
 	return nil
 }
@@ -450,7 +582,7 @@ func sortTodoSlice(items []*model.Todo, parentMode string) {
 	})
 }
 
-func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo, status string) []*model.Todo {
+func filterTreeByPredicate(roots []*model.Todo, childrenMap map[int64][]*model.Todo, pred func(*model.Todo) bool) []*model.Todo {
 	var keepSubtree func(node *model.Todo) bool
 	keepSubtree = func(node *model.Todo) bool {
 		children := childrenMap[node.ID]
@@ -461,7 +593,7 @@ func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo
 			}
 		}
 		childrenMap[node.ID] = kept
-		return node.Status == status || len(kept) > 0
+		return pred(node) || len(kept) > 0
 	}
 
 	var keptRoots []*model.Todo
@@ -473,7 +605,7 @@ func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo
 	return keptRoots
 }
 
-func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, prefix string) {
+func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, matches map[int64]*model.SearchMatch, query, prefix string) {
 	children := childrenMap[parent.ID]
 	for i, child := range children {
 		isFirst := i == 0
@@ -518,8 +650,64 @@ func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*mo
 		}
 		line := formatTodoLine(child, itemPrefix, hasGrandchildren, ns)
 		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
-		renderChildren(w, child, childrenMap, noteSummaries, nextPrefix)
+		if matches != nil {
+			printMatchContext(w, child, matches[child.ID], query, nextPrefix+"  ")
+		}
+		renderChildren(w, child, childrenMap, noteSummaries, matches, query, nextPrefix)
 	}
+}
+
+func printMatchContext(w io.Writer, todo *model.Todo, match *model.SearchMatch, query, indent string) {
+	if match == nil {
+		return
+	}
+	if match.MatchedDescription {
+		fmt.Fprintf(w, "%smatch (desc): %s\n", indent, snippetAround(todo.Description, query, 72))
+	}
+	for _, n := range match.MatchedNotes {
+		fmt.Fprintf(w, "%smatch (note %s): %s\n", indent, n.CreatedAt.UTC().Format("2006-01-02"), snippetAround(n.Content, query, 72))
+	}
+}
+
+func snippetAround(text, query string, maxLen int) string {
+	clean := strings.Join(strings.Fields(text), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxLen {
+		return clean
+	}
+
+	lowerClean := strings.ToLower(clean)
+	lowerQuery := strings.ToLower(strings.TrimSpace(query))
+	byteIdx := strings.Index(lowerClean, lowerQuery)
+	runeIdx := 0
+	if byteIdx > 0 {
+		runeIdx = len([]rune(lowerClean[:byteIdx]))
+	}
+
+	queryRunes := len([]rune(lowerQuery))
+	start := runeIdx - (maxLen-queryRunes)/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxLen
+	if end > len(runes) {
+		end = len(runes)
+		if end-maxLen > 0 {
+			start = end - maxLen
+		} else {
+			start = 0
+		}
+	}
+
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("...")
+	}
+	b.WriteString(string(runes[start:end]))
+	if end < len(runes) {
+		b.WriteString("...")
+	}
+	return b.String()
 }
 
 func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary) string {

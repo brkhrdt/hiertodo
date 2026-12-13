@@ -50,6 +50,14 @@ type NoteSummary struct {
 	LastNoteAt time.Time
 }
 
+// SearchMatch records which fields of a todo matched a search query.
+type SearchMatch struct {
+	TodoID             int64
+	MatchedTopic       bool
+	MatchedDescription bool
+	MatchedNotes       []*Note
+}
+
 // CreateInput holds parameters for creating a new todo.
 type CreateInput struct {
 	Topic       string

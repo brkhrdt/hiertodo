@@ -302,6 +302,53 @@ func TestNoteSummaries(t *testing.T) {
 	}
 }
 
+func TestSearch(t *testing.T) {
+	st := openTestStore(t)
+
+	if _, err := st.Search("   ", model.ListFilter{}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("empty search: got %v, want ErrInvalidInput", err)
+	}
+
+	t1, _ := st.Create(model.CreateInput{Topic: "Deploy API", Description: "Configure TLS certificates"})
+	t2, _ := st.Create(model.CreateInput{Topic: "Database migration", Description: "100% tested_script"})
+	t3, _ := st.Create(model.CreateInput{Topic: "Write docs"})
+	_, _ = st.AddNote(t3.ID, "Remember to document TLS rotation")
+	_, _ = st.AddNote(t3.ID, "Second unrelated note")
+	tDel, _ := st.Create(model.CreateInput{Topic: "Deleted TLS item"})
+	_, _ = st.SoftDelete(tDel.ID)
+
+	// Case-insensitive search across topic, description, and notes (excluding deleted by default).
+	res, err := st.Search("tls", model.ListFilter{})
+	if err != nil {
+		t.Fatalf("search tls: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("expected 2 active matches for 'tls', got %d: %+v", len(res), res)
+	}
+	if m1 := res[t1.ID]; m1 == nil || m1.MatchedTopic || !m1.MatchedDescription || len(m1.MatchedNotes) != 0 {
+		t.Errorf("unexpected match for t1: %+v", m1)
+	}
+	if m3 := res[t3.ID]; m3 == nil || m3.MatchedTopic || m3.MatchedDescription || len(m3.MatchedNotes) != 1 {
+		t.Errorf("unexpected match for t3: %+v", m3)
+	}
+
+	// Escaping LIKE wildcards % and _.
+	resPct, err := st.Search("100%", model.ListFilter{})
+	if err != nil || len(resPct) != 1 || resPct[t2.ID] == nil {
+		t.Fatalf("expected only t2 for '100%%', got %+v (err=%v)", resPct, err)
+	}
+	resUnder, err := st.Search("_script", model.ListFilter{})
+	if err != nil || len(resUnder) != 1 || resUnder[t2.ID] == nil {
+		t.Fatalf("expected only t2 for '_script', got %+v (err=%v)", resUnder, err)
+	}
+
+	// Delete filter behavior.
+	resDel, err := st.Search("tls", model.ListFilter{OnlyDeleted: true})
+	if err != nil || len(resDel) != 1 || resDel[tDel.ID] == nil || !resDel[tDel.ID].MatchedTopic {
+		t.Fatalf("expected only tDel for OnlyDeleted search, got %+v (err=%v)", resDel, err)
+	}
+}
+
 func TestSoftDeleteRestoreAndPermanentPurge(t *testing.T) {
 	st := openTestStore(t)
 

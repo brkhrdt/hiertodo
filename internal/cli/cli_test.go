@@ -248,3 +248,50 @@ func TestNotesSummaryAndShowLayout(t *testing.T) {
 		t.Errorf("expected indented multiline note content at end:\n%s", showOut)
 	}
 }
+
+func TestSearchCLI(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "search.db")
+
+	mustRunCLI(t, dbPath, "add", "Backend Service", "--mode", "list")                      // #1
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Auth flow", "-d", "Use OAuth2 tokens")         // #2
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Metrics", "-d", "Prometheus scrape endpoint")  // #3
+	mustRunCLI(t, dbPath, "add", "Frontend App", "--mode", "set")                           // #4
+	mustRunCLI(t, dbPath, "add", "-p", "4", "Login form")                                   // #5
+	mustRunCLI(t, dbPath, "note", "5", "Needs OAuth2 redirect handling")
+	mustRunCLI(t, dbPath, "done", "5")
+
+	// Multi-word query in search command preserves ancestor context and shows match snippets.
+	searchOut := mustRunCLI(t, dbPath, "search", "OAuth2")
+	for _, want := range []string{
+		"#1 Backend Service [list]",
+		"1. [ ] #2 Auth flow",
+		"match (desc): Use OAuth2 tokens",
+		"#4 Frontend App [set]",
+		"- [x] #5 Login form",
+		"match (note ",
+		"Needs OAuth2 redirect handling",
+	} {
+		if !strings.Contains(searchOut, want) {
+			t.Errorf("search output missing %q\nFull output:\n%s", want, searchOut)
+		}
+	}
+	if strings.Contains(searchOut, "#3 Metrics") {
+		t.Errorf("unexpected non-matching sibling #3 in search output:\n%s", searchOut)
+	}
+
+	// list --search combined with --status and --parent.
+	listSearchOut := mustRunCLI(t, dbPath, "list", "--search", "OAuth2", "--status", "done")
+	if !strings.Contains(listSearchOut, "#5 Login form") || strings.Contains(listSearchOut, "#2 Auth flow") {
+		t.Errorf("unexpected list --search --status output:\n%s", listSearchOut)
+	}
+
+	parentSearchOut := mustRunCLI(t, dbPath, "search", "--parent", "1", "OAuth2")
+	if !strings.Contains(parentSearchOut, "#2 Auth flow") || strings.Contains(parentSearchOut, "#5 Login form") {
+		t.Errorf("unexpected search --parent output:\n%s", parentSearchOut)
+	}
+
+	noMatchOut := mustRunCLI(t, dbPath, "search", "nonexistent-xyz")
+	if !strings.Contains(noMatchOut, "No matching todos found.") {
+		t.Errorf("expected no matching todos message, got:\n%s", noMatchOut)
+	}
+}
