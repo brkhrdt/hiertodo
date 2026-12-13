@@ -11,7 +11,7 @@ endif
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install run test test-v vet fmt tidy clean \
+.PHONY: help build install run test test-v vet fmt tidy clean demo \
 	add list show update done reopen note remove restore
 
 help: ## Show available targets and usage
@@ -53,6 +53,9 @@ tidy: ## Tidy go.mod and go.sum
 
 clean: ## Remove built binary
 	rm -f $(BIN)
+
+demo: ## Run interactive feature demo
+	./demo.sh
 
 add: build ## Add a todo (pass flags/title via ARGS)
 	./$(BIN) $(DB_FLAG) add $(ARGS)

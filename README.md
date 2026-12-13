@@ -59,8 +59,11 @@ todo search "TLS"
 # Inspect details, children, and full notes at the end
 todo show 1
 
-# Append notes (append-only)
+# Append notes (append-only): inline, with -m + picker, or piped/redirected from stdin (no -i needed)
 todo note 1 "Schema reviewed and approved"
+todo note -m "Pick a todo interactively"
+git log -1 --oneline | todo note
+todo note 1 < notes.txt
 
 # Update fields, reorder within a list, change status, or clear deadline
 todo update 4 --pos 2

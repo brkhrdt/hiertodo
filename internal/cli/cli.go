@@ -114,7 +114,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	case "reopen":
 		err = runReopen(st, cfg, p, cmdArgs, stdout, stderr)
 	case "note":
-		err = runNote(st, cfg, p, cmdArgs, stdout, stderr)
+		err = runNote(st, cfg, p, stdin, cmdArgs, stdout, stderr)
 	case "remove", "rm", "delete":
 		err = runRemove(st, cfg, p, cmdArgs, stdout, stderr)
 	case "restore":
@@ -1620,7 +1620,11 @@ func runReopen(st *store.Store, cfg *config.Config, p *prompter, args []string, 
 }
 
 func newNoteFlagSet(out io.Writer, msg *string) *flag.FlagSet {
-	fs := newFlagSet("note", out, "Usage: todo note <id> <text...>")
+	fs := newFlagSet("note", out, `Usage:
+  todo note <id> <text...>
+  todo note [id] -m <text>
+  command | todo note [id]
+  todo note [id] < file`)
 	if msg == nil {
 		msg = new(string)
 	}
@@ -1629,7 +1633,7 @@ func newNoteFlagSet(out io.Writer, msg *string) *flag.FlagSet {
 	return fs
 }
 
-func runNote(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
+func runNote(st *store.Store, cfg *config.Config, p *prompter, stdin io.Reader, args []string, stdout, stderr io.Writer) error {
 	var msg string
 	fs := newNoteFlagSet(stderr, &msg)
 	visited, err := parseFlags(fs, args)
@@ -1637,37 +1641,68 @@ func runNote(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 		return err
 	}
 
+	hasMsgFlag := visited["message"] || visited["m"]
+	if hasMsgFlag && fs.NArg() > 1 {
+		return fmt.Errorf("unexpected positional arguments alongside --message")
+	}
+
 	var id int64
-	if fs.NArg() == 0 && p != nil {
-		picked, err := pickTodo(st, cfg, p, "Select todo for note", model.ListFilter{}, nil)
-		if err != nil {
-			return err
-		}
-		id = picked.ID
-	} else {
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: todo note <id> <text...>")
-		}
+	hasID := false
+	if fs.NArg() >= 1 {
 		id, err = parseID(fs.Arg(0))
 		if err != nil {
 			return err
 		}
+		hasID = true
 	}
 
-	content := msg
-	if !visited["message"] && !visited["m"] {
-		if fs.NArg() >= 2 {
-			content = strings.Join(fs.Args()[1:], " ")
-		} else if p != nil {
-			content, err = p.promptString("Note", "", true)
-			if err != nil {
-				return err
+	var content string
+	needPromptNote := false
+	switch {
+	case hasMsgFlag:
+		content = msg
+	case fs.NArg() >= 2:
+		content = strings.Join(fs.Args()[1:], " ")
+	case p != nil:
+		needPromptNote = true
+	default:
+		if stdin != nil {
+			raw, readErr := io.ReadAll(stdin)
+			if readErr != nil {
+				return fmt.Errorf("reading note from stdin: %w", readErr)
 			}
-		} else {
+			content = strings.TrimSpace(string(raw))
+		}
+		if content == "" {
+			if !hasID {
+				return fmt.Errorf("usage: todo note <id> <text...> (or pipe note text via stdin)")
+			}
 			return fmt.Errorf("note text is required")
 		}
-	} else if fs.NArg() > 1 {
-		return fmt.Errorf("unexpected positional arguments alongside --message")
+	}
+
+	if !hasID {
+		picker := p
+		if picker == nil {
+			tty, ttyErr := openTTY()
+			if ttyErr != nil {
+				return fmt.Errorf("cannot select todo interactively without a terminal (pass a todo ID: todo note <id>): %w", ttyErr)
+			}
+			defer func() { _ = tty.Close() }()
+			picker = newPrompter(tty, stderr)
+		}
+		picked, err := pickTodo(st, cfg, picker, "Select todo for note", model.ListFilter{}, nil)
+		if err != nil {
+			return err
+		}
+		id = picked.ID
+	}
+
+	if needPromptNote {
+		content, err = p.promptString("Note", "", true)
+		if err != nil {
+			return err
+		}
 	}
 
 	note, err := st.AddNote(id, content)

@@ -18,6 +18,12 @@ import (
 
 var errCancelled = errors.New("cancelled")
 
+// openTTY opens the controlling terminal for interactive prompts when stdin is piped or redirected.
+// Tests may override this function to simulate a TTY.
+var openTTY = func() (io.ReadCloser, error) {
+	return os.Open("/dev/tty")
+}
+
 // PickerOption represents a selectable item in an interactive picker.
 type PickerOption struct {
 	ID    int64
