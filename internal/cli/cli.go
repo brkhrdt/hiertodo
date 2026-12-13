@@ -1,0 +1,895 @@
+package cli
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"todo/internal/model"
+	"todo/internal/store"
+)
+
+// Run executes the CLI with the given arguments and output writers, returning an exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	dbPath := defaultDBPath()
+	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
+	globalFS.SetOutput(stderr)
+	globalFS.StringVar(&dbPath, "db", dbPath, "path to SQLite database file")
+	globalFS.Usage = func() {
+		printMainUsage(stderr)
+	}
+
+	if err := globalFS.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	rest := globalFS.Args()
+	if len(rest) == 0 {
+		printMainUsage(stdout)
+		return 0
+	}
+
+	cmd := rest[0]
+	cmdArgs := rest[1:]
+
+	if cmd == "help" || cmd == "-h" || cmd == "--help" {
+		if len(cmdArgs) > 0 {
+			return printCommandHelp(cmdArgs[0], stdout, stderr)
+		}
+		printMainUsage(stdout)
+		return 0
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error opening database %q: %v\n", dbPath, err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	switch cmd {
+	case "add":
+		err = runAdd(st, cmdArgs, stdout, stderr)
+	case "list", "ls", "tree":
+		err = runList(st, cmdArgs, stdout, stderr)
+	case "show", "inspect", "get":
+		err = runShow(st, cmdArgs, stdout, stderr)
+	case "update", "edit":
+		err = runUpdate(st, cmdArgs, stdout, stderr)
+	case "done", "complete":
+		err = runDone(st, cmdArgs, stdout, stderr)
+	case "reopen":
+		err = runReopen(st, cmdArgs, stdout, stderr)
+	case "note":
+		err = runNote(st, cmdArgs, stdout, stderr)
+	case "remove", "rm", "delete":
+		err = runRemove(st, cmdArgs, stdout, stderr)
+	case "restore":
+		err = runRestore(st, cmdArgs, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
+		printMainUsage(stderr)
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func defaultDBPath() string {
+	if env := os.Getenv("TODO_DB"); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		return filepath.Join(home, ".todo.db")
+	}
+	return "./todos.db"
+}
+
+func printMainUsage(w io.Writer) {
+	fmt.Fprint(w, `Hierarchical Todo Tracker (Go + SQLite)
+
+Usage:
+  todo [--db PATH] <command> [options] [arguments]
+
+Commands:
+  add         Create a new todo (root or child under a parent)
+  list        Display todos as a hierarchy (aliases: ls, tree)
+  show        Inspect full details, children, and notes of a todo (aliases: inspect, get)
+  update      Update topic, description, child mode, parent, order, or priority (alias: edit)
+  done        Mark a todo as done (alias: complete)
+  reopen      Reopen a completed todo
+  note        Append a timestamped note to a todo
+  remove      Soft-delete a todo, or permanently purge with --permanent/--purge (aliases: rm, delete)
+  restore     Restore a soft-deleted todo
+  help        Show help for a command
+
+Global Options:
+  --db PATH   SQLite database path (default: $TODO_DB or ~/.todo.db)
+
+Run 'todo help <command>' or 'todo <command> --help' for command options.
+`)
+}
+
+func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
+	switch cmd {
+	case "add":
+		_ = newAddFlagSet(stdout, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "list", "ls", "tree":
+		_ = newListFlagSet(stdout, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "show", "inspect", "get":
+		_ = newShowFlagSet(stdout, nil).Parse([]string{"--help"})
+	case "update", "edit":
+		_ = newUpdateFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "done", "complete":
+		fmt.Fprintln(stdout, "Usage: todo done <id>\n\nMark an active todo as completed.")
+	case "reopen":
+		fmt.Fprintln(stdout, "Usage: todo reopen <id>\n\nReopen a completed todo.")
+	case "note":
+		_ = newNoteFlagSet(stdout, nil).Parse([]string{"--help"})
+	case "remove", "rm", "delete":
+		_ = newRemoveFlagSet(stdout, nil, nil).Parse([]string{"--help"})
+	case "restore":
+		fmt.Fprintln(stdout, "Usage: todo restore <id>\n\nRestore a soft-deleted todo and its batch-deleted descendants.")
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n", cmd)
+		return 2
+	}
+	return 0
+}
+
+func newFlagSet(name string, out io.Writer, usageText string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(out)
+	fs.Usage = func() {
+		fmt.Fprintln(out, usageText)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+// reorderFlags moves flags before positional arguments so flags can appear anywhere on the command line.
+func reorderFlags(fs *flag.FlagSet, args []string) []string {
+	var flags []string
+	var pos []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			raw := strings.TrimPrefix(arg, "--")
+			if raw == arg {
+				raw = strings.TrimPrefix(arg, "-")
+			}
+			flagName := raw
+			hasEq := false
+			if eqIdx := strings.IndexByte(raw, '='); eqIdx >= 0 {
+				flagName = raw[:eqIdx]
+				hasEq = true
+			}
+
+			flags = append(flags, arg)
+			f := fs.Lookup(flagName)
+			if f != nil && !hasEq {
+				isBool := false
+				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok {
+					isBool = bf.IsBoolFlag()
+				}
+				if !isBool && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+		} else {
+			pos = append(pos, arg)
+		}
+	}
+
+	out := make([]string, 0, len(flags)+len(pos))
+	out = append(out, flags...)
+	out = append(out, pos...)
+	return out
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) (map[string]bool, error) {
+	reordered := reorderFlags(fs, args)
+	if err := fs.Parse(reordered); err != nil {
+		return nil, err
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return visited, nil
+}
+
+func parseID(raw string) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid todo id %q (must be a positive integer)", raw)
+	}
+	return id, nil
+}
+
+func newAddFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID *int64, pos *int) *flag.FlagSet {
+	fs := newFlagSet("add", out, "Usage: todo add [options] [topic]")
+	if topic == nil {
+		topic = new(string)
+	}
+	if desc == nil {
+		desc = new(string)
+	}
+	if mode == nil {
+		mode = new(string)
+	}
+	if priority == nil {
+		priority = new(string)
+	}
+	if parentID == nil {
+		parentID = new(int64)
+	}
+	if pos == nil {
+		pos = new(int)
+	}
+	fs.StringVar(topic, "topic", "", "todo topic/headline")
+	fs.StringVar(topic, "t", "", "todo topic/headline (shorthand)")
+	fs.StringVar(desc, "desc", "", "detailed description")
+	fs.StringVar(desc, "d", "", "detailed description (shorthand)")
+	fs.Int64Var(parentID, "parent", 0, "parent todo ID")
+	fs.Int64Var(parentID, "p", 0, "parent todo ID (shorthand)")
+	fs.StringVar(mode, "mode", model.ChildModeSet, "child ordering mode: 'list' or 'set'")
+	fs.StringVar(mode, "m", model.ChildModeSet, "child ordering mode (shorthand)")
+	fs.IntVar(pos, "pos", 0, "1-based position (only valid under a 'list' parent)")
+	fs.StringVar(priority, "priority", "none", "priority: none, low, medium, high")
+	return fs
+}
+
+func runAdd(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var topic, desc, mode, priority string
+	var parentID int64
+	var pos int
+	fs := newAddFlagSet(stderr, &topic, &desc, &mode, &priority, &parentID, &pos)
+
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+
+	if !visited["topic"] && !visited["t"] {
+		if fs.NArg() > 0 {
+			topic = strings.Join(fs.Args(), " ")
+		}
+	} else if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	prio, err := model.ParsePriority(priority)
+	if err != nil {
+		return err
+	}
+
+	in := model.CreateInput{
+		Topic:       topic,
+		Description: desc,
+		ChildMode:   mode,
+		Priority:    prio,
+	}
+	if visited["parent"] || visited["p"] {
+		if parentID <= 0 {
+			return fmt.Errorf("parent id must be a positive integer")
+		}
+		in.ParentID = &parentID
+	}
+	if visited["pos"] {
+		in.Position = &pos
+	}
+
+	created, err := st.Create(in)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "Created #%d: %s (mode: %s", created.ID, created.Topic, created.ChildMode)
+	if created.ParentID != nil {
+		fmt.Fprintf(stdout, ", parent: #%d", *created.ParentID)
+	}
+	if created.Position > 0 {
+		fmt.Fprintf(stdout, ", pos: %d", created.Position)
+	}
+	fmt.Fprintln(stdout, ")")
+	return nil
+}
+
+func newListFlagSet(out io.Writer, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+	fs := newFlagSet("list", out, "Usage: todo list [options]")
+	if parentID == nil {
+		parentID = new(int64)
+	}
+	if status == nil {
+		status = new(string)
+	}
+	if includeDeleted == nil {
+		includeDeleted = new(bool)
+	}
+	if onlyDeleted == nil {
+		onlyDeleted = new(bool)
+	}
+	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
+	fs.StringVar(status, "status", "all", "filter by status: all, open, done")
+	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
+	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
+	return fs
+}
+
+func runList(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var parentID int64
+	var status string
+	var includeDeleted, onlyDeleted bool
+	fs := newListFlagSet(stderr, &parentID, &status, &includeDeleted, &onlyDeleted)
+
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "all" {
+		if err := model.ValidateStatus(status); err != nil {
+			return fmt.Errorf("invalid status filter %q (must be all, open, or done)", status)
+		}
+	}
+
+	filter := model.ListFilter{
+		IncludeDeleted: includeDeleted,
+		OnlyDeleted:    onlyDeleted,
+	}
+	todos, err := st.List(filter)
+	if err != nil {
+		return err
+	}
+
+	byID := make(map[int64]*model.Todo, len(todos))
+	for _, t := range todos {
+		byID[t.ID] = t
+	}
+
+	childrenMap := make(map[int64][]*model.Todo)
+	var roots []*model.Todo
+	for _, t := range todos {
+		if t.ParentID != nil {
+			if _, ok := byID[*t.ParentID]; ok {
+				childrenMap[*t.ParentID] = append(childrenMap[*t.ParentID], t)
+				continue
+			}
+		}
+		roots = append(roots, t)
+	}
+
+	sortTodoSlice(roots, model.ChildModeSet)
+	for pid, children := range childrenMap {
+		parentMode := model.ChildModeSet
+		if p, ok := byID[pid]; ok {
+			parentMode = p.ChildMode
+		}
+		sortTodoSlice(children, parentMode)
+		childrenMap[pid] = children
+	}
+
+	if visited["parent"] {
+		if parentID <= 0 {
+			return fmt.Errorf("parent id must be a positive integer")
+		}
+		root, ok := byID[parentID]
+		if !ok {
+			if _, err := st.Get(parentID); err != nil {
+				return err
+			}
+			return fmt.Errorf("todo #%d is not visible with the current delete filter", parentID)
+		}
+		roots = []*model.Todo{root}
+	}
+
+	if status != "all" {
+		roots = filterTreeByStatus(roots, childrenMap, status)
+	}
+
+	if len(roots) == 0 {
+		fmt.Fprintln(stdout, "No todos found.")
+		return nil
+	}
+
+	for _, r := range roots {
+		line := formatTodoLine(r, "", len(childrenMap[r.ID]) > 0)
+		fmt.Fprintln(stdout, line)
+		renderChildren(stdout, r, childrenMap, "")
+	}
+	return nil
+}
+
+func sortTodoSlice(items []*model.Todo, parentMode string) {
+	sort.Slice(items, func(i, j int) bool {
+		if parentMode == model.ChildModeList {
+			if items[i].Position != items[j].Position {
+				return items[i].Position < items[j].Position
+			}
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func filterTreeByStatus(roots []*model.Todo, childrenMap map[int64][]*model.Todo, status string) []*model.Todo {
+	var keepSubtree func(node *model.Todo) bool
+	keepSubtree = func(node *model.Todo) bool {
+		children := childrenMap[node.ID]
+		var kept []*model.Todo
+		for _, c := range children {
+			if keepSubtree(c) {
+				kept = append(kept, c)
+			}
+		}
+		childrenMap[node.ID] = kept
+		return node.Status == status || len(kept) > 0
+	}
+
+	var keptRoots []*model.Todo
+	for _, r := range roots {
+		if keepSubtree(r) {
+			keptRoots = append(keptRoots, r)
+		}
+	}
+	return keptRoots
+}
+
+func renderChildren(w io.Writer, parent *model.Todo, childrenMap map[int64][]*model.Todo, prefix string) {
+	children := childrenMap[parent.ID]
+	for i, child := range children {
+		isLast := i == len(children)-1
+		connector := "├── "
+		nextPrefix := prefix + "│   "
+		if isLast {
+			connector = "└── "
+			nextPrefix = prefix + "    "
+		}
+
+		itemPrefix := "- "
+		if parent.ChildMode == model.ChildModeList {
+			pos := child.Position
+			if pos <= 0 {
+				pos = i + 1
+			}
+			itemPrefix = fmt.Sprintf("%d. ", pos)
+		}
+
+		hasGrandchildren := len(childrenMap[child.ID]) > 0
+		line := formatTodoLine(child, itemPrefix, hasGrandchildren)
+		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
+		renderChildren(w, child, childrenMap, nextPrefix)
+	}
+}
+
+func formatTodoLine(t *model.Todo, itemPrefix string, hasChildren bool) string {
+	box := "[ ]"
+	if t.Status == model.StatusDone {
+		box = "[x]"
+	}
+
+	var b strings.Builder
+	b.WriteString(itemPrefix)
+	b.WriteString(box)
+	fmt.Fprintf(&b, " #%d %s", t.ID, t.Topic)
+
+	if hasChildren || t.ChildMode == model.ChildModeList {
+		fmt.Fprintf(&b, " [%s]", t.ChildMode)
+	}
+	if label := model.PriorityLabel(t.Priority); label != "" {
+		fmt.Fprintf(&b, " (%s)", label)
+	}
+	if t.DeletedAt != nil {
+		b.WriteString(" [deleted]")
+	}
+	return b.String()
+}
+
+func newShowFlagSet(out io.Writer, includeDeleted *bool) *flag.FlagSet {
+	fs := newFlagSet("show", out, "Usage: todo show [options] <id>")
+	if includeDeleted == nil {
+		includeDeleted = new(bool)
+	}
+	fs.BoolVar(includeDeleted, "deleted", false, "allow inspecting a soft-deleted todo")
+	return fs
+}
+
+func runShow(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var includeDeleted bool
+	fs := newShowFlagSet(stderr, &includeDeleted)
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo show [--deleted] <id>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	todo, err := st.Get(id)
+	if err != nil {
+		return err
+	}
+	if todo.DeletedAt != nil && !includeDeleted {
+		return fmt.Errorf("todo #%d is soft-deleted (pass --deleted to inspect)", id)
+	}
+
+	var parent *model.Todo
+	if todo.ParentID != nil {
+		parent, err = st.Get(*todo.ParentID)
+		if err != nil {
+			parent = nil
+		}
+	}
+
+	children, err := st.ListChildren(id, includeDeleted)
+	if err != nil {
+		return err
+	}
+	notes, err := st.ListNotes(id)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "ID:          #%d\n", todo.ID)
+	fmt.Fprintf(stdout, "Topic:       %s\n", todo.Topic)
+	if todo.CompletedAt != nil {
+		fmt.Fprintf(stdout, "Status:      %s (completed %s)\n", todo.Status, formatDisplayTime(*todo.CompletedAt))
+	} else {
+		fmt.Fprintf(stdout, "Status:      %s\n", todo.Status)
+	}
+
+	prio := model.PriorityLabel(todo.Priority)
+	if prio == "" {
+		prio = "none"
+	}
+	fmt.Fprintf(stdout, "Priority:    %s\n", prio)
+
+	if todo.ParentID != nil {
+		if parent != nil {
+			fmt.Fprintf(stdout, "Parent:      #%d (%s)\n", parent.ID, parent.Topic)
+		} else {
+			fmt.Fprintf(stdout, "Parent:      #%d\n", *todo.ParentID)
+		}
+	} else {
+		fmt.Fprintln(stdout, "Parent:      none (root)")
+	}
+
+	fmt.Fprintf(stdout, "Child Mode:  %s\n", todo.ChildMode)
+	if (parent != nil && parent.ChildMode == model.ChildModeList) || todo.Position > 0 {
+		fmt.Fprintf(stdout, "Position:    %d\n", todo.Position)
+	}
+	fmt.Fprintf(stdout, "Created:     %s\n", formatDisplayTime(todo.CreatedAt))
+	fmt.Fprintf(stdout, "Updated:     %s\n", formatDisplayTime(todo.UpdatedAt))
+	if todo.DeletedAt != nil {
+		fmt.Fprintf(stdout, "Deleted:     %s\n", formatDisplayTime(*todo.DeletedAt))
+	}
+
+	if todo.Description != "" {
+		fmt.Fprintf(stdout, "Description:\n  %s\n", strings.ReplaceAll(todo.Description, "\n", "\n  "))
+	} else {
+		fmt.Fprintln(stdout, "Description: (none)")
+	}
+
+	fmt.Fprintf(stdout, "Children (%s):\n", todo.ChildMode)
+	if len(children) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+	} else {
+		for i, c := range children {
+			prefix := "- "
+			if todo.ChildMode == model.ChildModeList {
+				pos := c.Position
+				if pos <= 0 {
+					pos = i + 1
+				}
+				prefix = fmt.Sprintf("%d. ", pos)
+			}
+			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, prefix, false))
+		}
+	}
+
+	fmt.Fprintln(stdout, "Notes:")
+	if len(notes) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+	} else {
+		for _, n := range notes {
+			fmt.Fprintf(stdout, "  [%s] %s\n", formatDisplayTime(n.CreatedAt), n.Content)
+		}
+	}
+
+	return nil
+}
+
+func formatDisplayTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
+}
+
+func newUpdateFlagSet(out io.Writer, topic, desc, mode, priority *string, parentID *int64, root *bool, pos *int) *flag.FlagSet {
+	fs := newFlagSet("update", out, "Usage: todo update <id> [options]")
+	if topic == nil {
+		topic = new(string)
+	}
+	if desc == nil {
+		desc = new(string)
+	}
+	if mode == nil {
+		mode = new(string)
+	}
+	if priority == nil {
+		priority = new(string)
+	}
+	if parentID == nil {
+		parentID = new(int64)
+	}
+	if root == nil {
+		root = new(bool)
+	}
+	if pos == nil {
+		pos = new(int)
+	}
+	fs.StringVar(topic, "topic", "", "new topic")
+	fs.StringVar(topic, "t", "", "new topic (shorthand)")
+	fs.StringVar(desc, "desc", "", "new description (pass \"\" to clear)")
+	fs.StringVar(desc, "d", "", "new description (shorthand)")
+	fs.StringVar(mode, "mode", "", "new child ordering mode: 'list' or 'set'")
+	fs.StringVar(mode, "m", "", "new child ordering mode (shorthand)")
+	fs.Int64Var(parentID, "parent", 0, "new parent todo ID")
+	fs.Int64Var(parentID, "p", 0, "new parent todo ID (shorthand)")
+	fs.BoolVar(root, "root", false, "move todo to top-level (clear parent)")
+	fs.IntVar(pos, "pos", 0, "new 1-based position (under a 'list' parent)")
+	fs.StringVar(priority, "priority", "", "new priority: none, low, medium, high")
+	return fs
+}
+
+func runUpdate(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var topic, desc, mode, priority string
+	var parentID int64
+	var root bool
+	var pos int
+	fs := newUpdateFlagSet(stderr, &topic, &desc, &mode, &priority, &parentID, &root, &pos)
+
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo update <id> [options]")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	if len(visited) == 0 {
+		return fmt.Errorf("no update flags provided")
+	}
+	if (visited["parent"] || visited["p"]) && root {
+		return fmt.Errorf("cannot specify both --parent and --root")
+	}
+
+	var in model.UpdateInput
+	if visited["topic"] || visited["t"] {
+		in.Topic = &topic
+	}
+	if visited["desc"] || visited["d"] {
+		in.Description = &desc
+	}
+	if visited["mode"] || visited["m"] {
+		in.ChildMode = &mode
+	}
+	if visited["parent"] || visited["p"] {
+		if parentID <= 0 {
+			return fmt.Errorf("parent id must be a positive integer")
+		}
+		in.SetParent = true
+		in.ParentID = &parentID
+	} else if root {
+		in.SetParent = true
+		in.ParentID = nil
+	}
+	if visited["pos"] {
+		in.Position = &pos
+	}
+	if visited["priority"] {
+		p, err := model.ParsePriority(priority)
+		if err != nil {
+			return err
+		}
+		in.Priority = &p
+	}
+
+	updated, err := st.Update(id, in)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Updated #%d: %s\n", updated.ID, updated.Topic)
+	return nil
+}
+
+func runDone(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("done", stderr, "Usage: todo done <id>")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo done <id>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	todo, changed, err := st.MarkDone(id)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Fprintf(stdout, "Todo #%d is already done: %s\n", todo.ID, todo.Topic)
+		return nil
+	}
+	fmt.Fprintf(stdout, "Marked #%d done: %s\n", todo.ID, todo.Topic)
+	return nil
+}
+
+func runReopen(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("reopen", stderr, "Usage: todo reopen <id>")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo reopen <id>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	todo, changed, err := st.Reopen(id)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Fprintf(stdout, "Todo #%d is already open: %s\n", todo.ID, todo.Topic)
+		return nil
+	}
+	fmt.Fprintf(stdout, "Reopened #%d: %s\n", todo.ID, todo.Topic)
+	return nil
+}
+
+func newNoteFlagSet(out io.Writer, msg *string) *flag.FlagSet {
+	fs := newFlagSet("note", out, "Usage: todo note <id> <text...>")
+	if msg == nil {
+		msg = new(string)
+	}
+	fs.StringVar(msg, "message", "", "note text")
+	fs.StringVar(msg, "m", "", "note text (shorthand)")
+	return fs
+}
+
+func runNote(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var msg string
+	fs := newNoteFlagSet(stderr, &msg)
+	visited, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: todo note <id> <text...>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	content := msg
+	if !visited["message"] && !visited["m"] {
+		if fs.NArg() < 2 {
+			return fmt.Errorf("note text is required")
+		}
+		content = strings.Join(fs.Args()[1:], " ")
+	} else if fs.NArg() > 1 {
+		return fmt.Errorf("unexpected positional arguments alongside --message")
+	}
+
+	note, err := st.AddNote(id, content)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Added note #%d to todo #%d at %s\n", note.ID, note.TodoID, formatDisplayTime(note.CreatedAt))
+	return nil
+}
+
+func newRemoveFlagSet(out io.Writer, permanent, purge *bool) *flag.FlagSet {
+	fs := newFlagSet("remove", out, "Usage: todo remove [options] <id>")
+	if permanent == nil {
+		permanent = new(bool)
+	}
+	if purge == nil {
+		purge = new(bool)
+	}
+	fs.BoolVar(permanent, "permanent", false, "permanently delete from database")
+	fs.BoolVar(purge, "purge", false, "permanently delete from database (alias for --permanent)")
+	return fs
+}
+
+func runRemove(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	var permanent, purge bool
+	fs := newRemoveFlagSet(stderr, &permanent, &purge)
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo remove [--permanent|--purge] <id>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	if permanent || purge {
+		if err := st.Purge(id); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Permanently purged todo #%d.\n", id)
+		return nil
+	}
+
+	count, err := st.SoftDelete(id)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Soft-deleted todo #%d (%d item(s) affected).\n", id, count)
+	return nil
+}
+
+func runRestore(st *store.Store, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("restore", stderr, "Usage: todo restore <id>")
+	if _, err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: todo restore <id>")
+	}
+	id, err := parseID(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+
+	count, err := st.Restore(id)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Restored todo #%d (%d item(s) affected).\n", id, count)
+	return nil
+}

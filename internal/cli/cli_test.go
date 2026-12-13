@@ -1,0 +1,161 @@
+package cli_test
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"todo/internal/cli"
+)
+
+func runCLI(t *testing.T, dbPath string, args ...string) (int, string, string) {
+	t.Helper()
+	fullArgs := append([]string{"--db", dbPath}, args...)
+	var out, errOut bytes.Buffer
+	code := cli.Run(fullArgs, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func mustRunCLI(t *testing.T, dbPath string, args ...string) string {
+	t.Helper()
+	code, out, errOut := runCLI(t, dbPath, args...)
+	if code != 0 {
+		t.Fatalf("cli %v failed (code=%d): stderr=%s stdout=%s", args, code, errOut, out)
+	}
+	return out
+}
+
+func TestCLIFullWorkflow(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+
+	// Add root list and root set, testing flexible flag placement.
+	out := mustRunCLI(t, dbPath, "add", "Launch App", "--mode", "list", "--priority", "high", "-d", "Ship v1")
+	if !strings.Contains(out, "Created #1: Launch App (mode: list)") {
+		t.Fatalf("unexpected add output: %s", out)
+	}
+
+	mustRunCLI(t, dbPath, "add", "-p", "1", "Write specs")
+	mustRunCLI(t, dbPath, "add", "--parent", "1", "Deploy", "--mode", "set")
+	mustRunCLI(t, dbPath, "add", "--parent", "1", "--pos", "2", "Run tests")
+
+	// Add unordered children under #3 (Deploy [set]).
+	mustRunCLI(t, dbPath, "add", "-p", "3", "Check DNS")
+	mustRunCLI(t, dbPath, "add", "-p", "3", "Verify TLS")
+
+	// Mark #2 done and add append-only notes to #1.
+	mustRunCLI(t, dbPath, "done", "2")
+	mustRunCLI(t, dbPath, "note", "1", "Started", "planning", "phase")
+	mustRunCLI(t, dbPath, "note", "1", "--message", "Schema approved")
+
+	treeOut := mustRunCLI(t, dbPath, "list")
+	for _, want := range []string{
+		"[ ] #1 Launch App [list] (high)",
+		"├── 1. [x] #2 Write specs",
+		"├── 2. [ ] #4 Run tests",
+		"└── 3. [ ] #3 Deploy [set]",
+		"    ├── - [ ] #5 Check DNS",
+		"    └── - [ ] #6 Verify TLS",
+	} {
+		if !strings.Contains(treeOut, want) {
+			t.Errorf("tree output missing %q\nFull output:\n%s", want, treeOut)
+		}
+	}
+
+	// Status filters.
+	doneOut := mustRunCLI(t, dbPath, "list", "--status", "done")
+	if !strings.Contains(doneOut, "#2 Write specs") || strings.Contains(doneOut, "#4 Run tests") {
+		t.Errorf("unexpected --status done output:\n%s", doneOut)
+	}
+	openOut := mustRunCLI(t, dbPath, "list", "--status", "open")
+	if strings.Contains(openOut, "#2 Write specs") || !strings.Contains(openOut, "#4 Run tests") {
+		t.Errorf("unexpected --status open output:\n%s", openOut)
+	}
+
+	// Reopen #2.
+	mustRunCLI(t, dbPath, "reopen", "2")
+
+	// Show #1 details + notes + children.
+	showOut := mustRunCLI(t, dbPath, "show", "1")
+	for _, want := range []string{
+		"ID:          #1",
+		"Topic:       Launch App",
+		"Priority:    high",
+		"Child Mode:  list",
+		"Ship v1",
+		"1. [ ] #2 Write specs",
+		"Started planning phase",
+		"Schema approved",
+	} {
+		if !strings.Contains(showOut, want) {
+			t.Errorf("show output missing %q\nFull output:\n%s", want, showOut)
+		}
+	}
+
+	// Update topic, clear description with --desc "", move #5 to root.
+	mustRunCLI(t, dbPath, "update", "1", "--topic", "Launch App v2", "--desc", "")
+	showUpdated := mustRunCLI(t, dbPath, "show", "1")
+	if !strings.Contains(showUpdated, "Topic:       Launch App v2") || !strings.Contains(showUpdated, "Description: (none)") {
+		t.Errorf("update did not apply cleanly:\n%s", showUpdated)
+	}
+	mustRunCLI(t, dbPath, "update", "5", "--root")
+	show5 := mustRunCLI(t, dbPath, "show", "5")
+	if !strings.Contains(show5, "Parent:      none (root)") {
+		t.Errorf("expected #5 to be root:\n%s", show5)
+	}
+
+	// Soft delete #3 (and its remaining child #6).
+	rmOut := mustRunCLI(t, dbPath, "remove", "3")
+	if !strings.Contains(rmOut, "2 item(s) affected") {
+		t.Errorf("unexpected remove output: %s", rmOut)
+	}
+	afterRM := mustRunCLI(t, dbPath, "list")
+	if strings.Contains(afterRM, "#3 Deploy") || strings.Contains(afterRM, "#6 Verify TLS") {
+		t.Errorf("soft-deleted items should be hidden from default list:\n%s", afterRM)
+	}
+	onlyDel := mustRunCLI(t, dbPath, "list", "--only-deleted")
+	if !strings.Contains(onlyDel, "#3 Deploy [set] [deleted]") || !strings.Contains(onlyDel, "#6 Verify TLS [deleted]") {
+		t.Errorf("unexpected --only-deleted output:\n%s", onlyDel)
+	}
+
+	// Restore #3.
+	mustRunCLI(t, dbPath, "restore", "3")
+	afterRestore := mustRunCLI(t, dbPath, "list")
+	if !strings.Contains(afterRestore, "#3 Deploy") || !strings.Contains(afterRestore, "#6 Verify TLS") {
+		t.Errorf("restored items missing from list:\n%s", afterRestore)
+	}
+
+	// Permanent purge with --permanent (flags after positional arg).
+	purgeOut := mustRunCLI(t, dbPath, "remove", "3", "--permanent")
+	if !strings.Contains(purgeOut, "Permanently purged todo #3") {
+		t.Errorf("unexpected purge output: %s", purgeOut)
+	}
+	allAfterPurge := mustRunCLI(t, dbPath, "list", "--deleted")
+	if strings.Contains(allAfterPurge, "#3 Deploy") || strings.Contains(allAfterPurge, "#6 Verify TLS") {
+		t.Errorf("purged items should not appear even with --deleted:\n%s", allAfterPurge)
+	}
+}
+
+func TestCLIErrors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "err.db")
+
+	if code, _, errOut := runCLI(t, dbPath, "unknowncmd"); code == 0 || !strings.Contains(errOut, "unknown command") {
+		t.Errorf("expected non-zero for unknown command, code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := runCLI(t, dbPath, "add"); code == 0 || !strings.Contains(errOut, "topic cannot be empty") {
+		t.Errorf("expected error for empty add, code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := runCLI(t, dbPath, "show", "999"); code == 0 || !strings.Contains(errOut, "not found") {
+		t.Errorf("expected error for missing show, code=%d err=%s", code, errOut)
+	}
+	mustRunCLI(t, dbPath, "add", "Only item")
+	if code, _, errOut := runCLI(t, dbPath, "update", "1"); code == 0 || !strings.Contains(errOut, "no update flags") {
+		t.Errorf("expected error for update with no flags, code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := runCLI(t, dbPath, "remove", "1"); code != 0 {
+		t.Fatalf("soft delete failed: %s", errOut)
+	}
+	if code, _, errOut := runCLI(t, dbPath, "show", "1"); code == 0 || !strings.Contains(errOut, "soft-deleted") {
+		t.Errorf("expected error inspecting soft-deleted item without --deleted, code=%d err=%s", code, errOut)
+	}
+}
