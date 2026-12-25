@@ -17,6 +17,37 @@ import (
 	"todo/internal/store"
 )
 
+const (
+	ExitCodeOK         = 0
+	ExitCodeError      = 1
+	ExitCodeUsage      = 2
+	ExitCodeOutOfScope = 3
+)
+
+type subtreeFlag struct {
+	seen bool
+	id   int64
+	raw  string
+}
+
+func (f *subtreeFlag) String() string {
+	return f.raw
+}
+
+func (f *subtreeFlag) Set(val string) error {
+	if f.seen {
+		return fmt.Errorf("duplicate --subtree flag")
+	}
+	f.seen = true
+	f.raw = val
+	id, err := parseID(val)
+	if err != nil {
+		return fmt.Errorf("invalid --subtree value: %w", err)
+	}
+	f.id = id
+	return nil
+}
+
 // Run executes the CLI in non-interactive mode with the given arguments and output writers.
 func Run(args []string, stdout, stderr io.Writer) int {
 	return RunWithIO(args, strings.NewReader(""), stdout, stderr, false)
@@ -27,21 +58,23 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	var dbPath string
 	var configPath string
 	var forceInteractive bool
+	var subtree subtreeFlag
 	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
 	globalFS.SetOutput(stderr)
 	globalFS.StringVar(&dbPath, "db", "", "path to SQLite database file")
 	globalFS.StringVar(&configPath, "config", "", "path to XDG config JSON file")
 	globalFS.BoolVar(&forceInteractive, "interactive", false, "enable interactive guided prompts")
 	globalFS.BoolVar(&forceInteractive, "i", false, "enable interactive guided prompts (shorthand)")
+	globalFS.Var(&subtree, "subtree", "restrict invocation to subtree rooted at todo ID")
 	globalFS.Usage = func() {
 		printMainUsage(stderr)
 	}
 
 	if err := globalFS.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return ExitCodeOK
 		}
-		return 2
+		return ExitCodeUsage
 	}
 
 	if forceInteractive {
@@ -51,7 +84,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	rest := globalFS.Args()
 	if len(rest) == 0 {
 		printMainUsage(stdout)
-		return 0
+		return ExitCodeOK
 	}
 
 	cmd := rest[0]
@@ -60,7 +93,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error loading config: %v\n", err)
-		return 1
+		return ExitCodeError
 	}
 
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
@@ -68,28 +101,36 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 			return printCommandHelp(cmdArgs[0], cfg, stdout, stderr)
 		}
 		printMainUsage(stdout)
-		return 0
+		return ExitCodeOK
 	}
 
 	resolvedDB := resolveDBPath(dbPath, cfg)
 
 	if cmd == "config" {
+		if subtree.seen {
+			fmt.Fprintln(stderr, `error: --subtree is not supported with command "config"`)
+			return ExitCodeError
+		}
 		if err := runConfig(cfg, resolvedDB, cmdArgs, stdout, stderr); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				return 0
+				return ExitCodeOK
 			}
 			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+			return ExitCodeError
 		}
-		return 0
+		return ExitCodeOK
 	}
 
 	st, err := store.OpenWithConfig(resolvedDB, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening database %q: %v\n", resolvedDB, err)
-		return 1
+		return ExitCodeError
 	}
 	defer func() { _ = st.Close() }()
+
+	if subtree.seen {
+		st = st.WithSubtree(subtree.id)
+	}
 
 	var p *prompter
 	if interactive {
@@ -122,21 +163,24 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printMainUsage(stderr)
-		return 2
+		return ExitCodeUsage
 	}
 
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return ExitCodeOK
 		}
 		if errors.Is(err, errCancelled) {
 			fmt.Fprintln(stderr, "Cancelled.")
-			return 0
+			return ExitCodeOK
 		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
+		if errors.Is(err, store.ErrOutOfScope) {
+			return ExitCodeOutOfScope
+		}
+		return ExitCodeError
 	}
-	return 0
+	return ExitCodeOK
 }
 
 func resolveDBPath(explicit string, cfg *config.Config) string {
@@ -160,7 +204,7 @@ func printMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Hierarchical Todo Tracker (Go + SQLite)
 
 Usage:
-  todo [--db PATH] [--config PATH] [-i|--interactive] <command> [options] [arguments]
+  todo [--db PATH] [--config PATH] [--subtree ID] [-i|--interactive] <command> [options] [arguments]
 
 Commands:
   add         Create a new todo (root or child under a parent)
@@ -180,6 +224,7 @@ Commands:
 Global Options:
   --db PATH       SQLite database path (default: $TODO_DB, config db_path, or ~/.todo.db)
   --config PATH   XDG config file path (default: $TODO_CONFIG, $XDG_CONFIG_HOME/todo/config.json, or ~/.config/todo/config.json)
+  --subtree ID    Restrict this invocation to the subtree rooted at todo ID (root and descendants)
   -i, --interactive
                   Force interactive guided prompts (also auto-enabled on a TTY when args are omitted)
 
@@ -390,6 +435,9 @@ func runAdd(st *store.Store, cfg *config.Config, p *prompter, args []string, std
 			return fmt.Errorf("parent id must be a positive integer")
 		}
 		in.ParentID = &parentID
+	} else if rootID, scoped := st.SubtreeRoot(); scoped {
+		r := rootID
+		in.ParentID = &r
 	}
 	if visited["pos"] {
 		in.Position = &pos
@@ -422,6 +470,7 @@ func createAndPrintTodo(st *store.Store, cfg *config.Config, in model.CreateInpu
 }
 
 func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout io.Writer) error {
+	rootID, scoped := st.SubtreeRoot()
 	todos, err := st.List(model.ListFilter{})
 	if err != nil {
 		return err
@@ -431,10 +480,10 @@ func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout 
 	var selectedParent *model.Todo
 	if len(todos) > 0 {
 		chosen, err := pickTodoFromSlice(p, cfg, "Select parent todo", todos, todoPickerConfig{
-			IncludeRootOption: true,
+			IncludeRootOption: !scoped,
 			ShowNewChildHint:  true,
 			ShowModeInRow:     true,
-			DefaultRoot:       true,
+			DefaultRoot:       !scoped,
 		})
 		if err != nil {
 			return err
@@ -452,6 +501,9 @@ func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout 
 				fmt.Fprintf(p.out, "Parent: %s [%s]\n", formatAncestorPath(selectedParent, byID), selectedParent.ChildMode)
 			}
 		}
+	} else if scoped {
+		r := rootID
+		parentID = &r
 	}
 
 	topic, err := p.promptString("Topic", "", true)
@@ -1009,8 +1061,11 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 		return fmt.Errorf("todo #%d is soft-deleted (pass --deleted to inspect)", id)
 	}
 
+	rootID, scoped := st.SubtreeRoot()
+	isScopeRoot := scoped && todo.ID == rootID
+
 	var parent *model.Todo
-	if todo.ParentID != nil {
+	if todo.ParentID != nil && !isScopeRoot {
 		parent, err = st.Get(*todo.ParentID)
 		if err != nil {
 			parent = nil
@@ -1040,7 +1095,9 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 	}
 	fmt.Fprintf(stdout, "Priority:    %s\n", prio)
 
-	if todo.ParentID != nil {
+	if isScopeRoot {
+		fmt.Fprintln(stdout, "Parent:      none (subtree root)")
+	} else if todo.ParentID != nil {
 		if parent != nil {
 			fmt.Fprintf(stdout, "Parent:      #%d (%s)\n", parent.ID, parent.Topic)
 		} else {
@@ -1051,7 +1108,7 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 	}
 
 	fmt.Fprintf(stdout, "Child Mode:  %s\n", todo.ChildMode)
-	if (parent != nil && parent.ChildMode == model.ChildModeList) || todo.Position > 0 {
+	if !isScopeRoot && ((parent != nil && parent.ChildMode == model.ChildModeList) || todo.Position > 0) {
 		fmt.Fprintf(stdout, "Position:    %d\n", todo.Position)
 	}
 	if todo.Deadline != nil {
@@ -1338,49 +1395,54 @@ func runUpdateInteractive(st *store.Store, cfg *config.Config, p *prompter, id i
 		in.ChildMode = &newMode
 	}
 
-	parentChoices := []string{"keep", "pick"}
-	if todo.ParentID != nil {
-		parentChoices = append(parentChoices, "root")
-	}
-	parentAction, err := p.promptChoice("Parent", parentChoices, "keep")
-	if err != nil {
-		return err
-	}
+	rootID, scoped := st.SubtreeRoot()
+	isScopeRoot := scoped && todo.ID == rootID
+
 	effParentID := todo.ParentID
-	switch parentAction {
-	case "root":
-		in.SetParent = true
-		in.ParentID = nil
-		effParentID = nil
-	case "pick":
-		todos, err := st.List(model.ListFilter{})
+	if !isScopeRoot {
+		parentChoices := []string{"keep", "pick"}
+		if !scoped && todo.ParentID != nil {
+			parentChoices = append(parentChoices, "root")
+		}
+		parentAction, err := p.promptChoice("Parent", parentChoices, "keep")
 		if err != nil {
 			return err
 		}
-		chosen, err := pickTodoFromSlice(p, cfg, "Select new parent", todos, todoPickerConfig{
-			IncludeRootOption: true,
-			ShowNewChildHint:  true,
-			ShowModeInRow:     true,
-			DefaultRoot:       true,
-			Selectable: func(t *model.Todo) bool {
-				return t.ID != todo.ID
-			},
-		})
-		if err != nil {
-			return err
-		}
-		in.SetParent = true
-		if chosen == nil {
+		switch parentAction {
+		case "root":
+			in.SetParent = true
 			in.ParentID = nil
 			effParentID = nil
-		} else {
-			pid := chosen.ID
-			in.ParentID = &pid
-			effParentID = &pid
+		case "pick":
+			todos, err := st.List(model.ListFilter{})
+			if err != nil {
+				return err
+			}
+			chosen, err := pickTodoFromSlice(p, cfg, "Select new parent", todos, todoPickerConfig{
+				IncludeRootOption: !scoped,
+				ShowNewChildHint:  true,
+				ShowModeInRow:     true,
+				DefaultRoot:       !scoped,
+				Selectable: func(t *model.Todo) bool {
+					return t.ID != todo.ID
+				},
+			})
+			if err != nil {
+				return err
+			}
+			in.SetParent = true
+			if chosen == nil {
+				in.ParentID = nil
+				effParentID = nil
+			} else {
+				pid := chosen.ID
+				in.ParentID = &pid
+				effParentID = &pid
+			}
 		}
 	}
 
-	if effParentID != nil {
+	if !isScopeRoot && effParentID != nil {
 		parent, err := st.Get(*effParentID)
 		if err == nil && parent.ChildMode == model.ChildModeList {
 			children, err := st.ListChildren(parent.ID, false)
@@ -1714,7 +1776,11 @@ func runRemove(st *store.Store, cfg *config.Config, p *prompter, args []string, 
 	var id int64
 	if fs.NArg() == 0 && p != nil {
 		filter := model.ListFilter{IncludeDeleted: permanent || purge}
-		picked, err := pickTodo(st, cfg, p, "Select todo to remove", filter, nil)
+		var pred func(*model.Todo) bool
+		if rootID, scoped := st.SubtreeRoot(); scoped {
+			pred = func(t *model.Todo) bool { return t.ID != rootID }
+		}
+		picked, err := pickTodo(st, cfg, p, "Select todo to remove", filter, pred)
 		if err != nil {
 			return err
 		}
@@ -1769,7 +1835,11 @@ func runRestore(st *store.Store, cfg *config.Config, p *prompter, args []string,
 	}
 	var id int64
 	if fs.NArg() == 0 && p != nil {
-		picked, err := pickTodo(st, cfg, p, "Select soft-deleted todo to restore", model.ListFilter{OnlyDeleted: true}, nil)
+		var pred func(*model.Todo) bool
+		if rootID, scoped := st.SubtreeRoot(); scoped {
+			pred = func(t *model.Todo) bool { return t.ID != rootID }
+		}
+		picked, err := pickTodo(st, cfg, p, "Select soft-deleted todo to restore", model.ListFilter{OnlyDeleted: true}, pred)
 		if err != nil {
 			return err
 		}

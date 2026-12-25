@@ -16,11 +16,13 @@ import (
 )
 
 var (
-	ErrNotFound     = errors.New("todo not found")
-	ErrDeleted      = errors.New("todo is soft-deleted")
-	ErrNotDeleted   = errors.New("todo is not soft-deleted")
-	ErrInvalidInput = errors.New("invalid input")
-	ErrCycle        = errors.New("parent assignment would create a cycle")
+	ErrNotFound          = errors.New("todo not found")
+	ErrDeleted           = errors.New("todo is soft-deleted")
+	ErrNotDeleted        = errors.New("todo is not soft-deleted")
+	ErrInvalidInput      = errors.New("invalid input")
+	ErrCycle             = errors.New("parent assignment would create a cycle")
+	ErrOutOfScope        = errors.New("out of scope")
+	ErrScopeRootNotFound = errors.New("subtree root not found")
 )
 
 const schemaSQL = `
@@ -59,8 +61,43 @@ END;
 
 // Store manages persistence of todos and notes in SQLite.
 type Store struct {
-	db  *sql.DB
-	cfg *config.Config
+	db        *sql.DB
+	cfg       *config.Config
+	scopeRoot *int64
+}
+
+// WithSubtree returns a view of the store restricted to the subtree rooted at rootID
+// (including rootID and all of its descendants). The returned Store shares the underlying
+// database connection and must not be closed separately if the original Store is closed.
+func (s *Store) WithSubtree(rootID int64) *Store {
+	r := rootID
+	return &Store{
+		db:        s.db,
+		cfg:       s.cfg,
+		scopeRoot: &r,
+	}
+}
+
+// SubtreeRoot returns the active subtree scope root ID, if any.
+func (s *Store) SubtreeRoot() (int64, bool) {
+	if s.scopeRoot == nil {
+		return 0, false
+	}
+	return *s.scopeRoot, true
+}
+
+// ValidateScope verifies that the configured subtree root exists in the database.
+// For unscoped stores, it returns nil.
+func (s *Store) ValidateScope() error {
+	if s.scopeRoot == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return requireScopeRootTx(tx, *s.scopeRoot)
 }
 
 // Open opens (or creates) a SQLite database at dbPath using default configuration.
@@ -330,6 +367,71 @@ func getTodoTx(tx *sql.Tx, id int64) (*model.Todo, error) {
 	return t, nil
 }
 
+const subtreeCTESQL = `WITH RECURSIVE subtree(id) AS (
+	SELECT id FROM todos WHERE id = ?
+	UNION ALL
+	SELECT t.id FROM todos t JOIN subtree s ON t.parent_id = s.id
+) `
+
+func requireScopeRootTx(tx *sql.Tx, rootID int64) error {
+	if rootID <= 0 {
+		return fmt.Errorf("%w: invalid subtree root #%d", ErrScopeRootNotFound, rootID)
+	}
+	var exists int
+	err := tx.QueryRow(`SELECT 1 FROM todos WHERE id = ?`, rootID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: todo #%d", ErrScopeRootNotFound, rootID)
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func isInSubtreeTx(tx *sql.Tx, rootID, targetID int64) (bool, error) {
+	if targetID <= 0 {
+		return false, nil
+	}
+	seen := make(map[int64]bool)
+	cur := targetID
+	for {
+		if seen[cur] {
+			return false, nil
+		}
+		seen[cur] = true
+
+		var parentID sql.NullInt64
+		err := tx.QueryRow(`SELECT parent_id FROM todos WHERE id = ?`, cur).Scan(&parentID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if cur == rootID {
+			return true, nil
+		}
+		if !parentID.Valid {
+			return false, nil
+		}
+		cur = parentID.Int64
+	}
+}
+
+func requireInSubtreeTx(tx *sql.Tx, rootID, targetID int64) error {
+	if err := requireScopeRootTx(tx, rootID); err != nil {
+		return err
+	}
+	ok, err := isInSubtreeTx(tx, rootID, targetID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: todo #%d is outside subtree #%d", ErrOutOfScope, targetID, rootID)
+	}
+	return nil
+}
+
 // Create inserts a new todo item into the database.
 func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 	topic := strings.TrimSpace(in.Topic)
@@ -359,6 +461,19 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		rootID := *s.scopeRoot
+		if err := requireScopeRootTx(tx, rootID); err != nil {
+			return nil, err
+		}
+		if in.ParentID == nil {
+			return nil, fmt.Errorf("%w: cannot create top-level todo outside subtree #%d", ErrOutOfScope, rootID)
+		}
+		if err := requireInSubtreeTx(tx, rootID, *in.ParentID); err != nil {
+			return nil, err
+		}
+	}
 
 	var parent *model.Todo
 	if in.ParentID != nil {
@@ -436,6 +551,18 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 
 // Get retrieves a todo by ID (including soft-deleted todos).
 func (s *Store) Get(id int64) (*model.Todo, error) {
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, id); err != nil {
+			return nil, err
+		}
+		return getTodoTx(tx, id)
+	}
+
 	row := s.db.QueryRow(`SELECT `+todoSelectCols+` FROM todos WHERE id = ?`, id)
 	t, err := scanTodo(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -449,6 +576,31 @@ func (s *Store) Get(id int64) (*model.Todo, error) {
 
 // List returns todos matching the filter, ordered deterministically by position then ID.
 func (s *Store) List(filter model.ListFilter) ([]*model.Todo, error) {
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireScopeRootTx(tx, *s.scopeRoot); err != nil {
+			return nil, err
+		}
+
+		query := subtreeCTESQL + `SELECT ` + todoSelectCols + ` FROM todos WHERE id IN (SELECT id FROM subtree)`
+		if clause := deleteFilterClause("", filter); clause != "" {
+			query += ` AND ` + clause
+		}
+		query += ` ORDER BY position ASC, id ASC`
+
+		rows, err := tx.Query(query, *s.scopeRoot)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+
+		return scanTodoRows(rows)
+	}
+
 	query := `SELECT ` + todoSelectCols + ` FROM todos`
 	if filter.OnlyDeleted {
 		query += ` WHERE deleted_at IS NOT NULL`
@@ -468,6 +620,31 @@ func (s *Store) List(filter model.ListFilter) ([]*model.Todo, error) {
 
 // ListChildren returns direct children of parentID ordered by position then ID.
 func (s *Store) ListChildren(parentID int64, includeDeleted bool) ([]*model.Todo, error) {
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, parentID); err != nil {
+			return nil, err
+		}
+
+		query := `SELECT ` + todoSelectCols + ` FROM todos WHERE parent_id = ?`
+		if !includeDeleted {
+			query += ` AND deleted_at IS NULL`
+		}
+		query += ` ORDER BY position ASC, id ASC`
+
+		rows, err := tx.Query(query, parentID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+
+		return scanTodoRows(rows)
+	}
+
 	query := `SELECT ` + todoSelectCols + ` FROM todos WHERE parent_id = ?`
 	if !includeDeleted {
 		query += ` AND deleted_at IS NULL`
@@ -505,6 +682,28 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		rootID := *s.scopeRoot
+		if err := requireInSubtreeTx(tx, rootID, id); err != nil {
+			return nil, err
+		}
+		if id == rootID {
+			if in.SetParent {
+				return nil, fmt.Errorf("%w: cannot reparent subtree root #%d", ErrOutOfScope, rootID)
+			}
+			if in.Position != nil {
+				return nil, fmt.Errorf("%w: cannot reorder subtree root #%d within its parent", ErrOutOfScope, rootID)
+			}
+		} else if in.SetParent {
+			if in.ParentID == nil {
+				return nil, fmt.Errorf("%w: cannot move todo #%d outside subtree #%d", ErrOutOfScope, id, rootID)
+			}
+			if err := requireInSubtreeTx(tx, rootID, *in.ParentID); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
@@ -702,6 +901,12 @@ func (s *Store) MarkDone(id int64) (*model.Todo, bool, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, id); err != nil {
+			return nil, false, err
+		}
+	}
+
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
 		return nil, false, err
@@ -738,6 +943,12 @@ func (s *Store) Reopen(id int64) (*model.Todo, bool, error) {
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, id); err != nil {
+			return nil, false, err
+		}
+	}
 
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
@@ -782,6 +993,12 @@ func (s *Store) AddNote(todoID int64, content string) (*model.Note, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return nil, err
+		}
+	}
+
 	todo, err := getTodoTx(tx, todoID)
 	if err != nil {
 		return nil, err
@@ -821,6 +1038,26 @@ func (s *Store) AddNote(todoID int64, content string) (*model.Note, error) {
 
 // ListNotes returns all notes for a todo in exact chronological append order.
 func (s *Store) ListNotes(todoID int64) ([]*model.Note, error) {
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return nil, err
+		}
+		rows, err := tx.Query(
+			`SELECT id, todo_id, content, created_at FROM notes WHERE todo_id = ? ORDER BY id ASC`,
+			todoID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		return scanNoteRows(rows)
+	}
+
 	rows, err := s.db.Query(
 		`SELECT id, todo_id, content, created_at FROM notes WHERE todo_id = ? ORDER BY id ASC`,
 		todoID,
@@ -830,6 +1067,10 @@ func (s *Store) ListNotes(todoID int64) ([]*model.Note, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	return scanNoteRows(rows)
+}
+
+func scanNoteRows(rows *sql.Rows) ([]*model.Note, error) {
 	var notes []*model.Note
 	for rows.Next() {
 		var n model.Note
@@ -852,6 +1093,32 @@ func (s *Store) ListNotes(todoID int64) ([]*model.Note, error) {
 
 // NoteSummaries returns per-todo note counts and latest note timestamps.
 func (s *Store) NoteSummaries() (map[int64]model.NoteSummary, error) {
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireScopeRootTx(tx, *s.scopeRoot); err != nil {
+			return nil, err
+		}
+		rows, err := tx.Query(subtreeCTESQL+`
+			SELECT n.todo_id, agg.cnt, n.created_at
+			FROM (
+				SELECT todo_id, COUNT(*) AS cnt, MAX(id) AS max_id
+				FROM notes
+				WHERE todo_id IN (SELECT id FROM subtree)
+				GROUP BY todo_id
+			) agg
+			JOIN notes n ON n.id = agg.max_id
+		`, *s.scopeRoot)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		return scanNoteSummaryRows(rows)
+	}
+
 	rows, err := s.db.Query(`
 		SELECT n.todo_id, agg.cnt, n.created_at
 		FROM (SELECT todo_id, COUNT(*) AS cnt, MAX(id) AS max_id FROM notes GROUP BY todo_id) agg
@@ -862,6 +1129,10 @@ func (s *Store) NoteSummaries() (map[int64]model.NoteSummary, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	return scanNoteSummaryRows(rows)
+}
+
+func scanNoteSummaryRows(rows *sql.Rows) (map[int64]model.NoteSummary, error) {
 	summaries := make(map[int64]model.NoteSummary)
 	for rows.Next() {
 		var todoID int64
@@ -925,10 +1196,79 @@ func (s *Store) Search(query string, filter model.ListFilter) (map[int64]*model.
 	}
 
 	todoQuery := `SELECT id, topic, description FROM todos WHERE (LOWER(topic) LIKE LOWER(?) ESCAPE '\' OR LOWER(description) LIKE LOWER(?) ESCAPE '\')`
+	todoArgs := []interface{}{pattern, pattern}
+	if s.scopeRoot != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := requireScopeRootTx(tx, *s.scopeRoot); err != nil {
+			return nil, err
+		}
+
+		todoQuery = subtreeCTESQL + `SELECT id, topic, description FROM todos WHERE id IN (SELECT id FROM subtree) AND (LOWER(topic) LIKE LOWER(?) ESCAPE '\' OR LOWER(description) LIKE LOWER(?) ESCAPE '\')`
+		todoArgs = []interface{}{*s.scopeRoot, pattern, pattern}
+		if clause := deleteFilterClause("", filter); clause != "" {
+			todoQuery += " AND " + clause
+		}
+		rows, err := tx.Query(todoQuery, todoArgs...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			var topic, desc string
+			if err := rows.Scan(&id, &topic, &desc); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			m := ensureMatch(id)
+			m.MatchedTopic = strings.Contains(strings.ToLower(topic), qLower)
+			m.MatchedDescription = strings.Contains(strings.ToLower(desc), qLower)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+
+		noteQuery := subtreeCTESQL + `SELECT n.id, n.todo_id, n.content, n.created_at FROM notes n JOIN todos t ON t.id = n.todo_id WHERE t.id IN (SELECT id FROM subtree) AND LOWER(n.content) LIKE LOWER(?) ESCAPE '\'`
+		if clause := deleteFilterClause("t", filter); clause != "" {
+			noteQuery += " AND " + clause
+		}
+		noteQuery += " ORDER BY n.id ASC"
+
+		noteRows, err := tx.Query(noteQuery, *s.scopeRoot, pattern)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = noteRows.Close() }()
+
+		for noteRows.Next() {
+			var n model.Note
+			var createdStr string
+			if err := noteRows.Scan(&n.ID, &n.TodoID, &n.Content, &createdStr); err != nil {
+				return nil, err
+			}
+			createdAt, err := parseTime(createdStr)
+			if err != nil {
+				return nil, fmt.Errorf("parse note created_at: %w", err)
+			}
+			n.CreatedAt = createdAt
+			m := ensureMatch(n.TodoID)
+			m.MatchedNotes = append(m.MatchedNotes, &n)
+		}
+		if err := noteRows.Err(); err != nil {
+			return nil, err
+		}
+		return matches, nil
+	}
+
 	if clause := deleteFilterClause("", filter); clause != "" {
 		todoQuery += " AND " + clause
 	}
-	rows, err := s.db.Query(todoQuery, pattern, pattern)
+	rows, err := s.db.Query(todoQuery, todoArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -991,6 +1331,16 @@ func (s *Store) SoftDelete(id int64) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if s.scopeRoot != nil {
+		rootID := *s.scopeRoot
+		if err := requireInSubtreeTx(tx, rootID, id); err != nil {
+			return 0, err
+		}
+		if id == rootID {
+			return 0, fmt.Errorf("%w: cannot remove subtree root #%d", ErrOutOfScope, rootID)
+		}
+	}
+
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
 		return 0, err
@@ -1040,6 +1390,16 @@ func (s *Store) Restore(id int64) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		rootID := *s.scopeRoot
+		if err := requireInSubtreeTx(tx, rootID, id); err != nil {
+			return 0, err
+		}
+		if id == rootID {
+			return 0, fmt.Errorf("%w: cannot restore subtree root #%d", ErrOutOfScope, rootID)
+		}
+	}
 
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
@@ -1102,6 +1462,16 @@ func (s *Store) Purge(id int64) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		rootID := *s.scopeRoot
+		if err := requireInSubtreeTx(tx, rootID, id); err != nil {
+			return err
+		}
+		if id == rootID {
+			return fmt.Errorf("%w: cannot purge subtree root #%d", ErrOutOfScope, rootID)
+		}
+	}
 
 	todo, err := getTodoTx(tx, id)
 	if err != nil {

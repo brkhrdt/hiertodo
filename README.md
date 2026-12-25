@@ -11,6 +11,7 @@ A lightweight CLI hierarchical todo tracker written in backwards-compatible Go a
 - **XDG configuration:** Customize statuses (with custom symbols and done flags), priorities, and defaults in `$XDG_CONFIG_HOME/todo/config.json` (or `~/.config/todo/config.json`, `$TODO_CONFIG`, or `--config`).
 - **Interactive / guided mode:** Running subcommands like `todo add`, `todo update`, `todo note`, `todo done`, `todo reopen`, `todo remove`, `todo restore`, `todo show`, or `todo status` without required arguments in a TTY (or with `-i`/`--interactive`) launches guided prompts with a pure-Go filter-and-pick selector (or `fzf` when available on `$PATH`, disable with `TODO_NO_FZF=1`).
 - **Soft-delete & permanent purge:** `remove` soft-deletes items, `restore` recovers them, and `remove --permanent` (or `--purge`) permanently removes them from SQLite.
+- **Subtree scoping (`--subtree <id>`):** Restrict a CLI invocation to a single todo and its descendants, preventing reads or writes from revealing or mutating ancestors, siblings, or disjoint trees.
 
 ## Build & Install
 
@@ -84,6 +85,39 @@ todo remove 3 --permanent
 # Inspect active XDG configuration
 todo config
 ```
+
+## Subtree Scoping (`--subtree <id>`)
+
+Pass `--subtree <id>` as a global option before the subcommand to restrict the invocation to todo `#<id>` and its descendants:
+
+```bash
+# List, search, and inspect within subtree #3
+todo --subtree 3 list
+todo --subtree 3 search "TLS"
+todo --subtree 3 show 3
+
+# Add implicitly attaches under the subtree root (#3) when --parent/-p is omitted
+todo --subtree 3 add "Subtask under #3"
+todo --subtree 3 add -p 5 "Subtask under descendant #5"
+```
+
+### Scoping Rules
+- **Isolation:** `list`, `search`, `show`, and interactive pickers only expose the subtree root and its descendants. `show <root>` masks the root's external parent (`Parent: none (subtree root)`) and omits its sibling position.
+- **Implicit parent for `add`:** Omitting `--parent`/`-p` attaches the new todo under the subtree root. Creating top-level roots or attaching under out-of-scope parents is rejected.
+- **Root boundary protection:** Non-structural updates on the subtree root (`update` topic/description/priority/status/deadline/mode, `status`, `done`, `reopen`, `note`, adding children) are permitted. Structural operations that cross or affect the external parent/siblings (`update --parent`, `update --root`, `update --pos`, `remove`, `remove --permanent`/`--purge`, `restore` on the subtree root) are rejected.
+- **Descendant hierarchy & lifecycle:** Reordering, reparenting within the subtree, soft-deleting, restoring, and purging descendants are permitted. Moving a descendant to `--root` or to an out-of-scope parent is rejected.
+- **Transactional checks:** Membership is re-evaluated inside each write transaction to avoid stale authorization.
+- **Fail-closed parsing & unsupported commands:** Missing, empty, non-positive, non-numeric, or repeated `--subtree` flags fail with exit code `2`. Nonexistent subtree roots fail with exit code `1` (`error: subtree root not found: ...`). Commands that cannot honor subtree scoping (`config`) fail with exit code `1`.
+
+### Error Contract
+| Exit Code | Meaning | Stderr Format |
+| --- | --- | --- |
+| `0` | Success (or help/cancelled prompt) | — |
+| `1` | Runtime, validation, unsupported command, or missing subtree root error | `error: <details>` (e.g. `error: subtree root not found: todo #<id>`) |
+| `2` | CLI flag/usage error (including invalid or duplicate `--subtree`) | flag usage error |
+| `3` | Target todo, parent reference, or root-boundary operation is outside `--subtree` | `error: out of scope: <details>` |
+
+> **Security note:** `--subtree` limits only the current CLI invocation. Calling plugins or wrappers must still enforce trusted scope selection rather than relying on untrusted callers to pass `--subtree`.
 
 ## Project Layout
 - `cmd/todo/main.go` — CLI entrypoint and TTY detection
