@@ -151,6 +151,49 @@ func Load(explicit string) (*Config, error) {
 	return cfg, nil
 }
 
+// InlineConfig holds programmatic configuration overrides (e.g. from the machine API)
+// without reading any files or environment variables.
+type InlineConfig struct {
+	DefaultChildMode string           `json:"defaultChildMode,omitempty"`
+	DefaultStatus    string           `json:"defaultStatus,omitempty"`
+	DoneStatus       string           `json:"doneStatus,omitempty"`
+	Statuses         []StatusConfig   `json:"statuses,omitempty"`
+	DefaultPriority  string           `json:"defaultPriority,omitempty"`
+	Priorities       []PriorityConfig `json:"priorities,omitempty"`
+}
+
+// FromInline builds and validates a Config from inline settings without touching the filesystem.
+func FromInline(ic InlineConfig) (*Config, error) {
+	cfg := Default()
+	if len(ic.Statuses) > 0 {
+		cfg.Statuses = make([]StatusConfig, len(ic.Statuses))
+		copy(cfg.Statuses, ic.Statuses)
+		cfg.DefaultStatusName = ic.DefaultStatus
+		cfg.DoneStatusName = ic.DoneStatus
+	} else {
+		if ic.DefaultStatus != "" {
+			cfg.DefaultStatusName = ic.DefaultStatus
+		}
+		if ic.DoneStatus != "" {
+			cfg.DoneStatusName = ic.DoneStatus
+		}
+	}
+	if len(ic.Priorities) > 0 {
+		cfg.Priorities = make([]PriorityConfig, len(ic.Priorities))
+		copy(cfg.Priorities, ic.Priorities)
+		cfg.DefaultPriorityName = ic.DefaultPriority
+	} else if ic.DefaultPriority != "" {
+		cfg.DefaultPriorityName = ic.DefaultPriority
+	}
+	if strings.TrimSpace(ic.DefaultChildMode) != "" {
+		cfg.DefaultChildModeName = ic.DefaultChildMode
+	}
+	if err := cfg.finalize(); err != nil {
+		return nil, fmt.Errorf("invalid inline config: %w", err)
+	}
+	return cfg, nil
+}
+
 func expandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		home, err := os.UserHomeDir()

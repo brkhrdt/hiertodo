@@ -158,11 +158,38 @@ todo --subtree 3 add -p 5 "Subtask under descendant #5"
 
 > **Security note:** `--subtree` limits only the current CLI invocation. Calling plugins or wrappers must still enforce trusted scope selection rather than relying on untrusted callers to pass `--subtree`.
 
+## Versioned Machine Interface (`v1`)
+
+For programmatic integrations (such as `@agentorg/plugin-todos`) that need typed JSON responses, multi-subtree scoping, inline vocabulary configuration, and atomic transactional preconditions without parsing human-formatted CLI output:
+
+- **Version & Capabilities Handshake**:
+  ```bash
+  todo --version
+  todo version --json
+  todo machine capabilities
+  ```
+  Returns JSON:
+  ```json
+  {
+    "name": "hiertodo",
+    "version": "0.2.0",
+    "machineApiVersion": 1,
+    "capabilities": ["machine.v1", "multi-subtree", "transactional-guards", "inline-vocabulary"]
+  }
+  ```
+- **Transactional Execution (`todo --db PATH machine exec`)**:
+  Reads a single bounded JSON request (`apiVersion: 1`, `op`, optional inline `config`, `scope: { fullAccess, rootIds }`, optional `guard: { expectedUserVersion, protectedRootIds, enforceEditableIds, editableIds }`, `params`) from `stdin` and writes a single JSON response (`{ apiVersion: 1, ok, data?, error?: { code, message } }`) to `stdout`.
+  - Supported ops: `list`, `note_summaries`, `search`, `show`, `add`, `update`, `done`, `reopen`, `note`, `remove`, `purge`, `restore`.
+  - Write operations run inside `BEGIN IMMEDIATE` and verify `PRAGMA user_version`, multi-subtree membership, protected roots, and editable-ID provenance guards atomically before mutating any row.
+  - Rejects `--subtree` and `-i`/`--interactive` flags.
+
 ## Project Layout
 - `cmd/todo/main.go` — CLI entrypoint and TTY detection
-- `internal/config/config.go` — XDG config loading, validation, and defaults
+- `internal/config/config.go` — XDG config loading, validation, inline config, and defaults
 - `internal/model/todo.go` — Domain structs, constants, and validation/deadline helpers
 - `internal/store/store.go` — SQLite schema, migrations, search, and transactional CRUD/hierarchy operations
+- `internal/store/machine.go` — Multi-subtree and transactional-guard machine store operations
 - `internal/cli/cli.go` — Command parsing, tree rendering, and subcommands
+- `internal/cli/machine.go` — Version/capabilities handshake and versioned JSON machine interface (`todo version`, `todo machine`)
 - `internal/cli/meta.go` — Per-item metadata CLI subcommands (`todo meta`) and JSON formatting
 - `internal/cli/prompt.go` — Guided interactive prompts, pure-Go filter-and-pick, and optional `fzf` integration

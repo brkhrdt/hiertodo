@@ -58,6 +58,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	var dbPath string
 	var configPath string
 	var forceInteractive bool
+	var showVersion bool
 	var subtree subtreeFlag
 	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
 	globalFS.SetOutput(stderr)
@@ -65,6 +66,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	globalFS.StringVar(&configPath, "config", "", "path to XDG config JSON file")
 	globalFS.BoolVar(&forceInteractive, "interactive", false, "enable interactive guided prompts")
 	globalFS.BoolVar(&forceInteractive, "i", false, "enable interactive guided prompts (shorthand)")
+	globalFS.BoolVar(&showVersion, "version", false, "print version and exit")
 	globalFS.Var(&subtree, "subtree", "restrict invocation to subtree rooted at todo ID")
 	globalFS.Usage = func() {
 		printMainUsage(stderr)
@@ -75,6 +77,10 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 			return ExitCodeOK
 		}
 		return ExitCodeUsage
+	}
+
+	if showVersion {
+		return runVersion(nil, stdout, stderr)
 	}
 
 	if forceInteractive {
@@ -89,6 +95,14 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 
 	cmd := rest[0]
 	cmdArgs := rest[1:]
+
+	if cmd == "version" {
+		return runVersion(cmdArgs, stdout, stderr)
+	}
+
+	if cmd == "machine" {
+		return runMachine(dbPath, configPath, subtree.seen, forceInteractive, cmdArgs, stdin, stdout, stderr)
+	}
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -222,12 +236,15 @@ Commands:
   remove      Soft-delete a todo, or permanently purge with --permanent/--purge (aliases: rm, delete)
   restore     Restore a soft-deleted todo
   config      Display resolved configuration path and active settings
+  version     Display version and machine API capabilities
+  machine     Versioned JSON machine interface (capabilities, exec)
   help        Show help for a command
 
 Global Options:
   --db PATH       SQLite database path (default: $TODO_DB, config db_path, or ~/.todo.db)
   --config PATH   XDG config file path (default: $TODO_CONFIG, $XDG_CONFIG_HOME/todo/config.json, or ~/.config/todo/config.json)
   --subtree ID    Restrict this invocation to the subtree rooted at todo ID (root and descendants)
+  --version       Print version and exit
   -i, --interactive
                   Force interactive guided prompts (also auto-enabled on a TTY when args are omitted)
 
@@ -263,6 +280,10 @@ func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) 
 		fmt.Fprintln(stdout, "Usage: todo restore <id>\n\nRestore a soft-deleted todo and its batch-deleted descendants.")
 	case "config":
 		fmt.Fprintln(stdout, "Usage: todo config\n\nDisplay resolved XDG config path and active statuses, priorities, and defaults.")
+	case "version":
+		fmt.Fprintln(stdout, "Usage: todo version [--json]\n\nPrint version and machine API capabilities.")
+	case "machine":
+		fmt.Fprintln(stdout, "Usage: todo [--db PATH] machine <capabilities|exec>\n\nVersioned JSON machine interface for programmatic integrations.")
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", cmd)
 		return 2
