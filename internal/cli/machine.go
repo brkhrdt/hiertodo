@@ -28,6 +28,7 @@ var machineCapabilities = []string{
 	"transactional-guards",
 	"inline-vocabulary",
 	"atomic-sidecars",
+	"meta",
 }
 
 // VersionInfo is the stable machine-readable version and capabilities handshake.
@@ -703,6 +704,99 @@ func dispatchMachineOp(
 			Data: map[string]any{
 				"id":       p.ID,
 				"affected": affected,
+			},
+		})
+
+	case "meta_set":
+		var p struct {
+			TodoID int64  `json:"todoId"`
+			Key    string `json:"key"`
+			Value  string `json:"value"`
+		}
+		if err := decodeParams(rawParams, &p); err != nil {
+			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid meta_set params: %v", err))
+		}
+		if err := st.MachineMetaSet(scope, guard, sidecars, p.TodoID, p.Key, p.Value); err != nil {
+			return writeMachineStoreError(stdout, err)
+		}
+		return writeMachineResponse(stdout, machineResponse{
+			APIVersion: MachineAPIVersion,
+			OK:         true,
+			Data: map[string]any{
+				"todoId": p.TodoID,
+				"key":    p.Key,
+				"value":  p.Value,
+			},
+		})
+
+	case "meta_get":
+		var p struct {
+			TodoID int64  `json:"todoId"`
+			Key    string `json:"key"`
+		}
+		if err := decodeParams(rawParams, &p); err != nil {
+			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid meta_get params: %v", err))
+		}
+		value, err := st.MachineMetaGet(scope, guard, p.TodoID, p.Key)
+		if err != nil {
+			return writeMachineStoreError(stdout, err)
+		}
+		return writeMachineResponse(stdout, machineResponse{
+			APIVersion: MachineAPIVersion,
+			OK:         true,
+			Data: map[string]any{
+				"todoId": p.TodoID,
+				"key":    p.Key,
+				"value":  value,
+			},
+		})
+
+	case "meta_list":
+		var p struct {
+			TodoID int64 `json:"todoId"`
+		}
+		if err := decodeParams(rawParams, &p); err != nil {
+			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid meta_list params: %v", err))
+		}
+		entries, err := st.MachineMetaList(scope, guard, p.TodoID)
+		if err != nil {
+			return writeMachineStoreError(stdout, err)
+		}
+		type metaEntryDTO struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		dtos := make([]metaEntryDTO, len(entries))
+		for i, e := range entries {
+			dtos[i] = metaEntryDTO{Key: e.Key, Value: e.Value}
+		}
+		return writeMachineResponse(stdout, machineResponse{
+			APIVersion: MachineAPIVersion,
+			OK:         true,
+			Data: map[string]any{
+				"todoId":  p.TodoID,
+				"entries": dtos,
+			},
+		})
+
+	case "meta_remove":
+		var p struct {
+			TodoID int64  `json:"todoId"`
+			Key    string `json:"key"`
+		}
+		if err := decodeParams(rawParams, &p); err != nil {
+			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid meta_remove params: %v", err))
+		}
+		if err := st.MachineMetaRemove(scope, guard, sidecars, p.TodoID, p.Key); err != nil {
+			return writeMachineStoreError(stdout, err)
+		}
+		return writeMachineResponse(stdout, machineResponse{
+			APIVersion: MachineAPIVersion,
+			OK:         true,
+			Data: map[string]any{
+				"todoId":  p.TodoID,
+				"key":     p.Key,
+				"removed": true,
 			},
 		})
 

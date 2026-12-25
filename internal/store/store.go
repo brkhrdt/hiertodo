@@ -1170,65 +1170,36 @@ func scanNoteSummaryRows(rows *sql.Rows) (map[int64]model.NoteSummary, error) {
 	return summaries, nil
 }
 
-// SetMetadata sets or replaces a case-sensitive nonempty metadata key on an active todo
-// without modifying any other metadata keys or todo fields.
-func (s *Store) SetMetadata(todoID int64, key, value string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if s.scopeRoot != nil {
-		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
-			return err
-		}
-	}
+func setMetadataTx(q sqlQuerier, todoID int64, key, value string) error {
 	if key == "" {
 		return fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
 	}
-
-	todo, err := getTodoTx(tx, todoID)
+	todo, err := getTodoTx(q, todoID)
 	if err != nil {
 		return err
 	}
 	if todo.DeletedAt != nil {
 		return ErrDeleted
 	}
-
-	if _, err := tx.Exec(
+	if _, err := q.Exec(
 		`INSERT INTO todo_metadata (todo_id, key, value) VALUES (?, ?, ?)
 		 ON CONFLICT(todo_id, key) DO UPDATE SET value = excluded.value`,
 		todoID, key, value,
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
-// GetMetadata retrieves the value of a single metadata key on a todo (including soft-deleted todos).
-func (s *Store) GetMetadata(todoID int64, key string) (string, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if s.scopeRoot != nil {
-		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
-			return "", err
-		}
-	}
+func getMetadataTx(q sqlQuerier, todoID int64, key string) (string, error) {
 	if key == "" {
 		return "", fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
 	}
-
-	if _, err := getTodoTx(tx, todoID); err != nil {
+	if _, err := getTodoTx(q, todoID); err != nil {
 		return "", err
 	}
-
 	var value string
-	err = tx.QueryRow(
+	err := q.QueryRow(
 		`SELECT value FROM todo_metadata WHERE todo_id = ? AND key = ?`,
 		todoID, key,
 	).Scan(&value)
@@ -1241,25 +1212,11 @@ func (s *Store) GetMetadata(todoID int64, key string) (string, error) {
 	return value, nil
 }
 
-// ListMetadata returns all metadata entries for a todo ordered deterministically by key (binary/UTF-8 order).
-func (s *Store) ListMetadata(todoID int64) ([]model.MetadataEntry, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
+func listMetadataTx(q sqlQuerier, todoID int64) ([]model.MetadataEntry, error) {
+	if _, err := getTodoTx(q, todoID); err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	if s.scopeRoot != nil {
-		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
-			return nil, err
-		}
-	}
-
-	if _, err := getTodoTx(tx, todoID); err != nil {
-		return nil, err
-	}
-
-	rows, err := tx.Query(
+	rows, err := q.Query(
 		`SELECT key, value FROM todo_metadata WHERE todo_id = ? ORDER BY key COLLATE BINARY ASC`,
 		todoID,
 	)
@@ -1282,6 +1239,86 @@ func (s *Store) ListMetadata(todoID int64) ([]model.MetadataEntry, error) {
 	return entries, nil
 }
 
+func removeMetadataTx(q sqlQuerier, todoID int64, key string) error {
+	if key == "" {
+		return fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
+	}
+	todo, err := getTodoTx(q, todoID)
+	if err != nil {
+		return err
+	}
+	if todo.DeletedAt != nil {
+		return ErrDeleted
+	}
+	res, err := q.Exec(
+		`DELETE FROM todo_metadata WHERE todo_id = ? AND key = ?`,
+		todoID, key,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %q on todo #%d", ErrMetadataNotFound, key, todoID)
+	}
+	return nil
+}
+
+// SetMetadata sets or replaces a case-sensitive nonempty metadata key on an active todo
+// without modifying any other metadata keys or todo fields.
+func (s *Store) SetMetadata(todoID int64, key, value string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return err
+		}
+	}
+	if err := setMetadataTx(tx, todoID, key, value); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetMetadata retrieves the value of a single metadata key on a todo (including soft-deleted todos).
+func (s *Store) GetMetadata(todoID int64, key string) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return "", err
+		}
+	}
+	return getMetadataTx(tx, todoID, key)
+}
+
+// ListMetadata returns all metadata entries for a todo ordered deterministically by key (binary/UTF-8 order).
+func (s *Store) ListMetadata(todoID int64) ([]model.MetadataEntry, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return nil, err
+		}
+	}
+	return listMetadataTx(tx, todoID)
+}
+
 // RemoveMetadata removes a single metadata key from an active todo without modifying other keys or todo fields.
 func (s *Store) RemoveMetadata(todoID int64, key string) error {
 	tx, err := s.db.Begin()
@@ -1295,31 +1332,8 @@ func (s *Store) RemoveMetadata(todoID int64, key string) error {
 			return err
 		}
 	}
-	if key == "" {
-		return fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
-	}
-
-	todo, err := getTodoTx(tx, todoID)
-	if err != nil {
+	if err := removeMetadataTx(tx, todoID, key); err != nil {
 		return err
-	}
-	if todo.DeletedAt != nil {
-		return ErrDeleted
-	}
-
-	res, err := tx.Exec(
-		`DELETE FROM todo_metadata WHERE todo_id = ? AND key = ?`,
-		todoID, key,
-	)
-	if err != nil {
-		return err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return fmt.Errorf("%w: %q on todo #%d", ErrMetadataNotFound, key, todoID)
 	}
 	return tx.Commit()
 }

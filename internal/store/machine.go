@@ -1495,3 +1495,106 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, sidecars 
 	})
 	return affected, err
 }
+
+func mapMetadataMachineErr(err error, todoID int64) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		return machineErr(CodeInvalidParams, "%s", err.Error())
+	case errors.Is(err, ErrDeleted):
+		return machineErr(CodeInvalidParams, "todo #%d is soft-deleted", todoID)
+	case errors.Is(err, ErrNotFound):
+		return machineErr(CodeNotFound, "todo #%d not found", todoID)
+	case errors.Is(err, ErrMetadataNotFound):
+		return machineErr(CodeNotFound, "%s", err.Error())
+	default:
+		return err
+	}
+}
+
+// MachineMetaSet sets or replaces a case-sensitive metadata key on an active in-scope todo
+// inside an immediate transaction with scope/generation guards and optional activity sidecar.
+func (s *Store) MachineMetaSet(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, todoID int64, key, value string) error {
+	return s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
+		if err != nil {
+			return err
+		}
+		if err := rs.assertInScope(todoID); err != nil {
+			return err
+		}
+		if err := setMetadataTx(q, todoID, key, value); err != nil {
+			return mapMetadataMachineErr(err, todoID)
+		}
+		if err := applyActivitySidecarTx(q, sidecars, todoID, formatTime(time.Now().UTC())); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// MachineMetaGet reads a single metadata key from an in-scope todo (including soft-deleted todos).
+func (s *Store) MachineMetaGet(scope MachineScope, guard MachineGuard, todoID int64, key string) (string, error) {
+	var value string
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
+		if err != nil {
+			return err
+		}
+		if err := rs.assertInScope(todoID); err != nil {
+			return err
+		}
+		v, err := getMetadataTx(q, todoID, key)
+		if err != nil {
+			return mapMetadataMachineErr(err, todoID)
+		}
+		value = v
+		return nil
+	})
+	return value, err
+}
+
+// MachineMetaList lists all metadata entries for an in-scope todo (including soft-deleted todos)
+// in deterministic binary/UTF-8 key order.
+func (s *Store) MachineMetaList(scope MachineScope, guard MachineGuard, todoID int64) ([]model.MetadataEntry, error) {
+	var entries []model.MetadataEntry
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
+		if err != nil {
+			return err
+		}
+		if err := rs.assertInScope(todoID); err != nil {
+			return err
+		}
+		list, err := listMetadataTx(q, todoID)
+		if err != nil {
+			return mapMetadataMachineErr(err, todoID)
+		}
+		entries = list
+		return nil
+	})
+	return entries, err
+}
+
+// MachineMetaRemove removes a single metadata key from an active in-scope todo
+// inside an immediate transaction with scope/generation guards and optional activity sidecar.
+func (s *Store) MachineMetaRemove(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, todoID int64, key string) error {
+	return s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
+		if err != nil {
+			return err
+		}
+		if err := rs.assertInScope(todoID); err != nil {
+			return err
+		}
+		if err := removeMetadataTx(q, todoID, key); err != nil {
+			return mapMetadataMachineErr(err, todoID)
+		}
+		if err := applyActivitySidecarTx(q, sidecars, todoID, formatTime(time.Now().UTC())); err != nil {
+			return err
+		}
+		return nil
+	})
+}
