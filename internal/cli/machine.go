@@ -280,11 +280,13 @@ func runMachine(dbPath, configPath string, subtreeSeen, interactive bool, args [
 			return writeMachineError(stdout, store.CodeInvalidParams, err.Error())
 		}
 		maxNoteBytes = req.Config.MaxNoteBytes
-	} else {
+	} else if configPath != "" {
 		cfg, err = config.Load(configPath)
 		if err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("load config: %v", err))
 		}
+	} else {
+		cfg = config.Default()
 	}
 
 	resolvedDB := resolveDBPath(dbPath, cfg)
