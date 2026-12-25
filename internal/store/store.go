@@ -314,6 +314,12 @@ type rowScanner interface {
 	Scan(dest ...interface{}) error
 }
 
+type sqlQuerier interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 const todoSelectCols = `id, topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at, deleted_at`
 
 func scanTodo(sc rowScanner) (*model.Todo, error) {
@@ -363,7 +369,7 @@ func scanTodo(sc rowScanner) (*model.Todo, error) {
 	return &t, nil
 }
 
-func getTodoTx(tx *sql.Tx, id int64) (*model.Todo, error) {
+func getTodoTx(tx sqlQuerier, id int64) (*model.Todo, error) {
 	row := tx.QueryRow(`SELECT `+todoSelectCols+` FROM todos WHERE id = ?`, id)
 	t, err := scanTodo(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1666,7 +1672,7 @@ func equalInt64Ptr(a, b *int64) bool {
 	return *a == *b
 }
 
-func checkNoCycleTx(tx *sql.Tx, nodeID, candidateParentID int64) error {
+func checkNoCycleTx(tx sqlQuerier, nodeID, candidateParentID int64) error {
 	cur := candidateParentID
 	for {
 		if cur == nodeID {
@@ -1674,23 +1680,23 @@ func checkNoCycleTx(tx *sql.Tx, nodeID, candidateParentID int64) error {
 		}
 		var nextParent sql.NullInt64
 		err := tx.QueryRow(`SELECT parent_id FROM todos WHERE id = ?`, cur).Scan(&nextParent)
+		if errors.Is(err, sql.ErrNoRows) || !nextParent.Valid {
+			return nil
+		}
 		if err != nil {
 			return err
-		}
-		if !nextParent.Valid {
-			return nil
 		}
 		cur = nextParent.Int64
 	}
 }
 
-func countActiveChildrenTx(tx *sql.Tx, parentID int64) (int, error) {
+func countActiveChildrenTx(tx sqlQuerier, parentID int64) (int, error) {
 	var count int
 	err := tx.QueryRow(`SELECT COUNT(*) FROM todos WHERE parent_id = ? AND deleted_at IS NULL`, parentID).Scan(&count)
 	return count, err
 }
 
-func maxActiveChildPositionTx(tx *sql.Tx, parentID, excludeID int64) (int, error) {
+func maxActiveChildPositionTx(tx sqlQuerier, parentID, excludeID int64) (int, error) {
 	var maxPos sql.NullInt64
 	err := tx.QueryRow(
 		`SELECT MAX(position) FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ?`,
@@ -1705,7 +1711,7 @@ func maxActiveChildPositionTx(tx *sql.Tx, parentID, excludeID int64) (int, error
 	return int(maxPos.Int64), nil
 }
 
-func queryIDsTx(tx *sql.Tx, query string, args ...interface{}) ([]int64, error) {
+func queryIDsTx(tx sqlQuerier, query string, args ...interface{}) ([]int64, error) {
 	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -1727,7 +1733,7 @@ func queryIDsTx(tx *sql.Tx, query string, args ...interface{}) ([]int64, error) 
 	return ids, nil
 }
 
-func assignSequentialPositionsTx(tx *sql.Tx, ids []int64) error {
+func assignSequentialPositionsTx(tx sqlQuerier, ids []int64) error {
 	for i, cid := range ids {
 		if _, err := tx.Exec(`UPDATE todos SET position = ? WHERE id = ?`, i+1, cid); err != nil {
 			return err
@@ -1736,7 +1742,7 @@ func assignSequentialPositionsTx(tx *sql.Tx, ids []int64) error {
 	return nil
 }
 
-func compactListChildrenTx(tx *sql.Tx, parentID, excludeID int64) error {
+func compactListChildrenTx(tx sqlQuerier, parentID, excludeID int64) error {
 	ids, err := queryIDsTx(
 		tx,
 		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ? ORDER BY position ASC, id ASC`,
@@ -1748,7 +1754,7 @@ func compactListChildrenTx(tx *sql.Tx, parentID, excludeID int64) error {
 	return assignSequentialPositionsTx(tx, ids)
 }
 
-func assignListPositionsByCreatedTx(tx *sql.Tx, parentID int64) error {
+func assignListPositionsByCreatedTx(tx sqlQuerier, parentID int64) error {
 	ids, err := queryIDsTx(
 		tx,
 		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC`,
@@ -1760,7 +1766,7 @@ func assignListPositionsByCreatedTx(tx *sql.Tx, parentID int64) error {
 	return assignSequentialPositionsTx(tx, ids)
 }
 
-func reorderSiblingTx(tx *sql.Tx, parentID, targetID int64, desiredPos int) (int, error) {
+func reorderSiblingTx(tx sqlQuerier, parentID, targetID int64, desiredPos int) (int, error) {
 	others, err := queryIDsTx(
 		tx,
 		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ? ORDER BY position ASC, id ASC`,
@@ -1798,7 +1804,7 @@ func reorderSiblingTx(tx *sql.Tx, parentID, targetID int64, desiredPos int) (int
 	return pos, nil
 }
 
-func collectSubtreeIDsTx(tx *sql.Tx, rootID int64, whereClause string, extraArgs ...interface{}) ([]int64, error) {
+func collectSubtreeIDsTx(tx sqlQuerier, rootID int64, whereClause string, extraArgs ...interface{}) ([]int64, error) {
 	result := []int64{rootID}
 	queue := []int64{rootID}
 	query := `SELECT id FROM todos WHERE parent_id = ? AND ` + whereClause
@@ -1819,10 +1825,10 @@ func collectSubtreeIDsTx(tx *sql.Tx, rootID int64, whereClause string, extraArgs
 	return result, nil
 }
 
-func collectActiveSubtreeIDsTx(tx *sql.Tx, rootID int64) ([]int64, error) {
+func collectActiveSubtreeIDsTx(tx sqlQuerier, rootID int64) ([]int64, error) {
 	return collectSubtreeIDsTx(tx, rootID, `deleted_at IS NULL`)
 }
 
-func collectDeletedBatchSubtreeIDsTx(tx *sql.Tx, rootID int64, batchTs string) ([]int64, error) {
+func collectDeletedBatchSubtreeIDsTx(tx sqlQuerier, rootID int64, batchTs string) ([]int64, error) {
 	return collectSubtreeIDsTx(tx, rootID, `deleted_at = ?`, batchTs)
 }

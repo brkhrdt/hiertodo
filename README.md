@@ -174,13 +174,14 @@ For programmatic integrations (such as `@agentorg/plugin-todos`) that need typed
     "name": "hiertodo",
     "version": "0.2.0",
     "machineApiVersion": 1,
-    "capabilities": ["machine.v1", "multi-subtree", "transactional-guards", "inline-vocabulary"]
+    "capabilities": ["machine.v1", "multi-subtree", "transactional-guards", "inline-vocabulary", "atomic-sidecars"]
   }
   ```
 - **Transactional Execution (`todo --db PATH machine exec`)**:
-  Reads a single bounded JSON request (`apiVersion: 1`, `op`, optional inline `config`, `scope: { fullAccess, rootIds }`, optional `guard: { expectedUserVersion, protectedRootIds, enforceEditableIds, editableIds }`, `params`) from `stdin` and writes a single JSON response (`{ apiVersion: 1, ok, data?, error?: { code, message } }`) to `stdout`.
+  Reads a single bounded JSON request (`apiVersion: 1`, `op`, optional inline `config`, `scope: { fullAccess, rootIds }`, optional `guard: { expectedGeneration, protectedRootIds, enforceEditableIds, editableIds }`, optional `sidecars: { namespace, recordCreator, recordActivity }`, `params`) from `stdin` and writes a single JSON response (`{ apiVersion: 1, ok, data?, error?: { code, message } }`) to `stdout`.
   - Supported ops: `list`, `note_summaries`, `search`, `show`, `add`, `update`, `done`, `reopen`, `note`, `remove`, `purge`, `restore`.
-  - Write operations run inside `BEGIN IMMEDIATE` and verify `PRAGMA user_version`, multi-subtree membership, protected roots, and editable-ID provenance guards atomically before mutating any row.
+  - Write operations run inside a single `BEGIN IMMEDIATE` transaction that verifies caller-owned generation state (`<namespace>_meta`), multi-subtree membership, protected roots, and editable-ID provenance guards before mutating any row, and atomically applies any requested creator/activity sidecar writes in the same transaction (rolling back the entire mutation if any sidecar write fails; no arbitrary SQL is accepted).
+  - **Response-loss semantics**: If the subprocess commits and then fails to deliver stdout (timeout, output cap, signal, or caller crash), the write and its sidecars are durably committed together. Callers must not blindly retry non-idempotent mutations (`add`, `note`, `update`, `remove`, `restore`) on transport errors without inspecting state first. `PRECONDITION_FAILED` is always checked before any write and is safe to retry after refreshing scope.
   - Rejects `--subtree` and `-i`/`--interactive` flags.
 
 ## Project Layout

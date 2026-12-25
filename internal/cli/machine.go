@@ -27,6 +27,7 @@ var machineCapabilities = []string{
 	"multi-subtree",
 	"transactional-guards",
 	"inline-vocabulary",
+	"atomic-sidecars",
 }
 
 // VersionInfo is the stable machine-readable version and capabilities handshake.
@@ -77,12 +78,13 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 }
 
 type machineRequest struct {
-	APIVersion int                    `json:"apiVersion"`
-	Op         string                 `json:"op"`
-	Config     *machineInlineConfig   `json:"config,omitempty"`
-	Scope      machineScopeReq        `json:"scope"`
-	Guard      machineGuardReq        `json:"guard,omitempty"`
-	Params     json.RawMessage        `json:"params,omitempty"`
+	APIVersion int                  `json:"apiVersion"`
+	Op         string               `json:"op"`
+	Config     *machineInlineConfig `json:"config,omitempty"`
+	Scope      machineScopeReq      `json:"scope"`
+	Guard      machineGuardReq      `json:"guard,omitempty"`
+	Sidecars   *machineSidecarsReq  `json:"sidecars,omitempty"`
+	Params     json.RawMessage      `json:"params,omitempty"`
 }
 
 type machineInlineConfig struct {
@@ -95,11 +97,29 @@ type machineScopeReq struct {
 	RootIDs    []int64 `json:"rootIds,omitempty"`
 }
 
+type machineGenerationReq struct {
+	Namespace string `json:"namespace"`
+	Key       string `json:"key"`
+	Value     int64  `json:"value"`
+}
+
 type machineGuardReq struct {
-	ExpectedUserVersion *int64  `json:"expectedUserVersion,omitempty"`
-	ProtectedRootIDs    []int64 `json:"protectedRootIds,omitempty"`
-	EnforceEditableIDs  bool    `json:"enforceEditableIds,omitempty"`
-	EditableIDs         []int64 `json:"editableIds,omitempty"`
+	ExpectedGeneration *machineGenerationReq `json:"expectedGeneration,omitempty"`
+	ProtectedRootIDs   []int64               `json:"protectedRootIds,omitempty"`
+	EnforceEditableIDs bool                  `json:"enforceEditableIds,omitempty"`
+	EditableIDs        []int64               `json:"editableIds,omitempty"`
+}
+
+type machineSidecarsReq struct {
+	Namespace      string `json:"namespace"`
+	RecordCreator  *struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	} `json:"recordCreator,omitempty"`
+	RecordActivity *struct {
+		ActorID string `json:"actorId"`
+		Action  string `json:"action"`
+	} `json:"recordActivity,omitempty"`
 }
 
 type machineErrorDTO struct {
@@ -301,13 +321,35 @@ func runMachine(dbPath, configPath string, subtreeSeen, interactive bool, args [
 		RootIDs:    req.Scope.RootIDs,
 	}
 	guard := store.MachineGuard{
-		ExpectedUserVersion: req.Guard.ExpectedUserVersion,
-		ProtectedRootIDs:    req.Guard.ProtectedRootIDs,
-		EnforceEditableIDs:  req.Guard.EnforceEditableIDs,
-		EditableIDs:         req.Guard.EditableIDs,
+		ProtectedRootIDs:   req.Guard.ProtectedRootIDs,
+		EnforceEditableIDs: req.Guard.EnforceEditableIDs,
+		EditableIDs:        req.Guard.EditableIDs,
+	}
+	if req.Guard.ExpectedGeneration != nil {
+		guard.ExpectedGeneration = &store.MachineGenerationCheck{
+			Namespace: req.Guard.ExpectedGeneration.Namespace,
+			Key:       req.Guard.ExpectedGeneration.Key,
+			Value:     req.Guard.ExpectedGeneration.Value,
+		}
+	}
+	var sidecars *store.MachineSidecars
+	if req.Sidecars != nil {
+		sidecars = &store.MachineSidecars{Namespace: req.Sidecars.Namespace}
+		if req.Sidecars.RecordCreator != nil {
+			sidecars.RecordCreator = &store.MachineCreatorSidecar{
+				Kind: req.Sidecars.RecordCreator.Kind,
+				ID:   req.Sidecars.RecordCreator.ID,
+			}
+		}
+		if req.Sidecars.RecordActivity != nil {
+			sidecars.RecordActivity = &store.MachineActivitySidecar{
+				ActorID: req.Sidecars.RecordActivity.ActorID,
+				Action:  req.Sidecars.RecordActivity.Action,
+			}
+		}
 	}
 
-	return dispatchMachineOp(st, cfg, scope, guard, maxNoteBytes, req.Op, req.Params, stdout)
+	return dispatchMachineOp(st, cfg, scope, guard, sidecars, maxNoteBytes, req.Op, req.Params, stdout)
 }
 
 func decodeParams(raw json.RawMessage, dst any) error {
@@ -324,6 +366,7 @@ func dispatchMachineOp(
 	cfg *config.Config,
 	scope store.MachineScope,
 	guard store.MachineGuard,
+	sidecars *store.MachineSidecars,
 	maxNoteBytes int,
 	op string,
 	rawParams json.RawMessage,
@@ -481,7 +524,7 @@ func dispatchMachineOp(
 			}
 			dl = parsed
 		}
-		created, err := st.MachineCreate(scope, guard, model.CreateInput{
+		created, err := st.MachineCreate(scope, guard, sidecars, model.CreateInput{
 			Topic:       p.Topic,
 			Description: p.Description,
 			ParentID:    p.ParentID,
@@ -525,7 +568,7 @@ func dispatchMachineOp(
 			}
 			dl = parsed
 		}
-		updated, err := st.MachineUpdate(scope, guard, p.ID, model.UpdateInput{
+		updated, err := st.MachineUpdate(scope, guard, sidecars, p.ID, model.UpdateInput{
 			Topic:       p.Topic,
 			Description: p.Description,
 			ChildMode:   p.ChildMode,
@@ -553,7 +596,7 @@ func dispatchMachineOp(
 		if err := decodeParams(rawParams, &p); err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid done params: %v", err))
 		}
-		todo, changed, err := st.MachineMarkDone(scope, guard, p.ID)
+		todo, changed, err := st.MachineMarkDone(scope, guard, sidecars, p.ID)
 		if err != nil {
 			return writeMachineStoreError(stdout, err)
 		}
@@ -573,7 +616,7 @@ func dispatchMachineOp(
 		if err := decodeParams(rawParams, &p); err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid reopen params: %v", err))
 		}
-		todo, changed, err := st.MachineReopen(scope, guard, p.ID)
+		todo, changed, err := st.MachineReopen(scope, guard, sidecars, p.ID)
 		if err != nil {
 			return writeMachineStoreError(stdout, err)
 		}
@@ -594,7 +637,7 @@ func dispatchMachineOp(
 		if err := decodeParams(rawParams, &p); err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid note params: %v", err))
 		}
-		note, err := st.MachineAddNote(scope, guard, p.TodoID, p.Content, maxNoteBytes)
+		note, err := st.MachineAddNote(scope, guard, sidecars, p.TodoID, p.Content, maxNoteBytes)
 		if err != nil {
 			return writeMachineStoreError(stdout, err)
 		}
@@ -650,7 +693,7 @@ func dispatchMachineOp(
 		if err := decodeParams(rawParams, &p); err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid restore params: %v", err))
 		}
-		affected, err := st.MachineRestore(scope, guard, p.ID)
+		affected, err := st.MachineRestore(scope, guard, sidecars, p.ID)
 		if err != nil {
 			return writeMachineStoreError(stdout, err)
 		}

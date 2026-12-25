@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ const (
 	CodePreconditionFailed = "PRECONDITION_FAILED"
 	CodeInternal           = "INTERNAL"
 )
+
+var validSidecarNamespaceRe = regexp.MustCompile(`^[a-z][a-z0-9_]{1,31}$`)
 
 // MachineError represents a structured error returned by machine operations.
 type MachineError struct {
@@ -43,12 +46,41 @@ type MachineScope struct {
 	RootIDs    []int64
 }
 
-// MachineGuard defines transactional preconditions enforced inside BEGIN IMMEDIATE.
+// MachineGenerationCheck verifies a caller-owned integer generation counter in <Namespace>_meta
+// inside the same SQLite transaction as the operation, avoiding reuse of SQLite's global user_version.
+type MachineGenerationCheck struct {
+	Namespace string
+	Key       string
+	Value     int64
+}
+
+// MachineCreatorSidecar records creation provenance in <Namespace>_creators atomically with add.
+type MachineCreatorSidecar struct {
+	Kind string // "client" | "agent" | "server"
+	ID   string
+}
+
+// MachineActivitySidecar records actor mutation activity in <Namespace>_activity (with monotonic
+// sequence in <Namespace>_meta) atomically with qualifying mutations.
+type MachineActivitySidecar struct {
+	ActorID string
+	Action  string
+}
+
+// MachineSidecars holds declarative, non-SQL sidecar writes executed inside the same BEGIN IMMEDIATE
+// transaction as the todo mutation so todo state and caller metadata never diverge.
+type MachineSidecars struct {
+	Namespace      string
+	RecordCreator  *MachineCreatorSidecar
+	RecordActivity *MachineActivitySidecar
+}
+
+// MachineGuard defines transactional preconditions enforced inside the SQLite transaction.
 type MachineGuard struct {
-	ExpectedUserVersion *int64
-	ProtectedRootIDs    []int64
-	EnforceEditableIDs  bool
-	EditableIDs         []int64
+	ExpectedGeneration *MachineGenerationCheck
+	ProtectedRootIDs   []int64
+	EnforceEditableIDs bool
+	EditableIDs        []int64
 }
 
 // MachineParentSummary is the parent reference returned by MachineShow.
@@ -67,6 +99,23 @@ type MachineShowResult struct {
 	Notes       []*model.Note
 }
 
+type connQuerier struct {
+	ctx  context.Context
+	conn *sql.Conn
+}
+
+func (c connQuerier) Exec(query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(c.ctx, query, args...)
+}
+
+func (c connQuerier) Query(query string, args ...any) (*sql.Rows, error) {
+	return c.conn.QueryContext(c.ctx, query, args...)
+}
+
+func (c connQuerier) QueryRow(query string, args ...any) *sql.Row {
+	return c.conn.QueryRowContext(c.ctx, query, args...)
+}
+
 type resolvedMachineScope struct {
 	fullAccess       bool
 	effectiveRootIDs []int64
@@ -77,7 +126,14 @@ type resolvedMachineScope struct {
 	editableSet      map[int64]bool
 }
 
-func (s *Store) withConnTx(immediate bool, fn func(ctx context.Context, conn *sql.Conn) error) error {
+func validateSidecarNamespace(ns string) error {
+	if !validSidecarNamespaceRe.MatchString(ns) {
+		return machineErr(CodeInvalidParams, "invalid sidecar namespace %q", ns)
+	}
+	return nil
+}
+
+func (s *Store) withConnTx(immediate bool, fn func(q sqlQuerier) error) error {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -100,7 +156,7 @@ func (s *Store) withConnTx(immediate bool, fn func(ctx context.Context, conn *sq
 		}
 	}()
 
-	if err := fn(ctx, conn); err != nil {
+	if err := fn(connQuerier{ctx: ctx, conn: conn}); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -110,22 +166,95 @@ func (s *Store) withConnTx(immediate bool, fn func(ctx context.Context, conn *sq
 	return nil
 }
 
-func checkUserVersionConn(ctx context.Context, conn *sql.Conn, expected *int64) error {
-	if expected == nil {
+func checkGenerationTx(q sqlQuerier, gen *MachineGenerationCheck) error {
+	if gen == nil {
 		return nil
 	}
-	var actual int64
-	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&actual); err != nil {
+	if err := validateSidecarNamespace(gen.Namespace); err != nil {
 		return err
 	}
-	if actual != *expected {
-		return machineErr(CodePreconditionFailed, "database scope version changed (expected %d, got %d)", *expected, actual)
+	key := strings.TrimSpace(gen.Key)
+	if key == "" || len(key) > 64 {
+		return machineErr(CodeInvalidParams, "invalid generation key %q", gen.Key)
+	}
+	metaTable := gen.Namespace + "_meta"
+	var actual int64
+	err := q.QueryRow(`SELECT COALESCE((SELECT value FROM `+metaTable+` WHERE key = ?), 0)`, key).Scan(&actual)
+	if err != nil {
+		return err
+	}
+	if actual != gen.Value {
+		return machineErr(CodePreconditionFailed, "policy generation %q changed (expected %d, got %d)", key, gen.Value, actual)
 	}
 	return nil
 }
 
-func resolveMachineScopeConn(ctx context.Context, conn *sql.Conn, scope MachineScope, guard MachineGuard) (*resolvedMachineScope, error) {
-	if err := checkUserVersionConn(ctx, conn, guard.ExpectedUserVersion); err != nil {
+func applyCreatorSidecarTx(q sqlQuerier, sc *MachineSidecars, todoID int64, timestamp string) error {
+	if sc == nil || sc.RecordCreator == nil {
+		return nil
+	}
+	if err := validateSidecarNamespace(sc.Namespace); err != nil {
+		return err
+	}
+	c := sc.RecordCreator
+	switch c.Kind {
+	case "client", "agent", "server":
+	default:
+		return machineErr(CodeInvalidParams, "invalid creator kind %q", c.Kind)
+	}
+	if strings.TrimSpace(c.ID) == "" {
+		return machineErr(CodeInvalidParams, "creator id cannot be empty")
+	}
+	creatorsTable := sc.Namespace + "_creators"
+	_, err := q.Exec(
+		`INSERT INTO `+creatorsTable+` (todo_id, creator_kind, creator_id, created_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(todo_id) DO NOTHING`,
+		todoID, c.Kind, c.ID, timestamp,
+	)
+	return err
+}
+
+func applyActivitySidecarTx(q sqlQuerier, sc *MachineSidecars, todoID int64, timestamp string) error {
+	if sc == nil || sc.RecordActivity == nil {
+		return nil
+	}
+	if err := validateSidecarNamespace(sc.Namespace); err != nil {
+		return err
+	}
+	a := sc.RecordActivity
+	if strings.TrimSpace(a.ActorID) == "" {
+		return machineErr(CodeInvalidParams, "activity actorId cannot be empty")
+	}
+	if strings.TrimSpace(a.Action) == "" {
+		return machineErr(CodeInvalidParams, "activity action cannot be empty")
+	}
+	metaTable := sc.Namespace + "_meta"
+	activityTable := sc.Namespace + "_activity"
+	if _, err := q.Exec(
+		`INSERT INTO `+metaTable+` (key, value) VALUES ('activity_seq', 1)
+		 ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+	); err != nil {
+		return err
+	}
+	var seq int64
+	if err := q.QueryRow(`SELECT value FROM ` + metaTable + ` WHERE key = 'activity_seq'`).Scan(&seq); err != nil {
+		return err
+	}
+	_, err := q.Exec(
+		`INSERT INTO `+activityTable+` (agent_id, todo_id, last_seq, last_action, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(agent_id, todo_id) DO UPDATE SET
+		   last_seq = excluded.last_seq,
+		   last_action = excluded.last_action,
+		   updated_at = excluded.updated_at`,
+		a.ActorID, todoID, seq, a.Action, timestamp,
+	)
+	return err
+}
+
+func resolveMachineScopeTx(q sqlQuerier, scope MachineScope, guard MachineGuard) (*resolvedMachineScope, error) {
+	if err := checkGenerationTx(q, guard.ExpectedGeneration); err != nil {
 		return nil, err
 	}
 
@@ -152,7 +281,6 @@ func resolveMachineScopeConn(ctx context.Context, conn *sql.Conn, scope MachineS
 		return rs, nil
 	}
 
-	// Verify which requested roots exist and collect their union of subtrees.
 	existingRoots := make([]int64, 0, len(scope.RootIDs))
 	rootSet := make(map[int64]bool, len(scope.RootIDs))
 	for _, rid := range scope.RootIDs {
@@ -160,7 +288,7 @@ func resolveMachineScopeConn(ctx context.Context, conn *sql.Conn, scope MachineS
 			continue
 		}
 		var one int
-		err := conn.QueryRowContext(ctx, `SELECT 1 FROM todos WHERE id = ?`, rid).Scan(&one)
+		err := q.QueryRow(`SELECT 1 FROM todos WHERE id = ?`, rid).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -174,14 +302,14 @@ func resolveMachineScopeConn(ctx context.Context, conn *sql.Conn, scope MachineS
 		return rs, nil
 	}
 
-	allowed, err := collectSubtreeIDsMultiConn(ctx, conn, existingRoots)
+	allowed, err := collectSubtreeIDsMultiTx(q, existingRoots)
 	if err != nil {
 		return nil, err
 	}
 	rs.allowedIDs = allowed
 
 	for _, rid := range existingRoots {
-		hasAnc, err := hasAncestorInSetConn(ctx, conn, rid, rootSet)
+		hasAnc, err := hasAncestorInSetTx(q, rid, rootSet)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +321,7 @@ func resolveMachineScopeConn(ctx context.Context, conn *sql.Conn, scope MachineS
 	return rs, nil
 }
 
-func collectSubtreeIDsMultiConn(ctx context.Context, conn *sql.Conn, rootIDs []int64) (map[int64]bool, error) {
+func collectSubtreeIDsMultiTx(q sqlQuerier, rootIDs []int64) (map[int64]bool, error) {
 	out := make(map[int64]bool)
 	if len(rootIDs) == 0 {
 		return out, nil
@@ -210,28 +338,23 @@ func collectSubtreeIDsMultiConn(ctx context.Context, conn *sql.Conn, rootIDs []i
 		SELECT t.id FROM todos t JOIN sub s ON t.parent_id = s.id
 	) SELECT DISTINCT id FROM sub`, strings.Join(placeholders, ", "))
 
-	rows, err := conn.QueryContext(ctx, query, args...)
+	ids, err := queryIDsTx(q, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
+	for _, id := range ids {
 		out[id] = true
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-func hasAncestorInSetConn(ctx context.Context, conn *sql.Conn, todoID int64, set map[int64]bool) (bool, error) {
+func hasAncestorInSetTx(q sqlQuerier, todoID int64, set map[int64]bool) (bool, error) {
 	cur := todoID
 	visited := make(map[int64]bool)
 	for !visited[cur] {
 		visited[cur] = true
 		var parentID sql.NullInt64
-		err := conn.QueryRowContext(ctx, `SELECT parent_id FROM todos WHERE id = ?`, cur).Scan(&parentID)
+		err := q.QueryRow(`SELECT parent_id FROM todos WHERE id = ?`, cur).Scan(&parentID)
 		if errors.Is(err, sql.ErrNoRows) || !parentID.Valid {
 			return false, nil
 		}
@@ -281,43 +404,24 @@ func (rs *resolvedMachineScope) projectTodo(t *model.Todo) *model.Todo {
 	return t
 }
 
-func getTodoConn(ctx context.Context, conn *sql.Conn, id int64) (*model.Todo, error) {
-	row := conn.QueryRowContext(ctx, `SELECT `+todoSelectCols+` FROM todos WHERE id = ?`, id)
-	t, err := scanTodo(row)
-	if errors.Is(err, sql.ErrNoRows) {
+func getMachineTodoTx(q sqlQuerier, id int64) (*model.Todo, error) {
+	t, err := getTodoTx(q, id)
+	if errors.Is(err, ErrNotFound) {
 		return nil, machineErr(CodeNotFound, "todo #%d not found", id)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return t, nil
+	return t, err
 }
 
-func assertCanShiftListSiblingsConn(ctx context.Context, conn *sql.Conn, rs *resolvedMachineScope, parentID int64, minPos int, excludeID int64, action string) error {
+func assertCanShiftListSiblingsTx(q sqlQuerier, rs *resolvedMachineScope, parentID int64, minPos int, excludeID int64, action string) error {
 	if !rs.enforceEditable {
 		return nil
 	}
-	rows, err := conn.QueryContext(
-		ctx,
+	ids, err := queryIDsTx(
+		q,
 		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND position >= ? AND id != ? ORDER BY position ASC, id ASC`,
 		parentID, minPos, excludeID,
 	)
 	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, id := range ids {
@@ -328,161 +432,11 @@ func assertCanShiftListSiblingsConn(ctx context.Context, conn *sql.Conn, rs *res
 	return nil
 }
 
-func countActiveChildrenConn(ctx context.Context, conn *sql.Conn, parentID int64) (int, error) {
-	var cnt int
-	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM todos WHERE parent_id = ? AND deleted_at IS NULL`, parentID).Scan(&cnt)
-	return cnt, err
-}
-
-func maxActiveChildPositionConn(ctx context.Context, conn *sql.Conn, parentID, excludeID int64) (int, error) {
-	var maxPos sql.NullInt64
-	err := conn.QueryRowContext(ctx, `SELECT MAX(position) FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ?`, parentID, excludeID).Scan(&maxPos)
-	if err != nil {
-		return 0, err
-	}
-	if !maxPos.Valid {
-		return 0, nil
-	}
-	return int(maxPos.Int64), nil
-}
-
-func compactListChildrenConn(ctx context.Context, conn *sql.Conn, parentID, excludeID int64) error {
-	rows, err := conn.QueryContext(
-		ctx,
-		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ? ORDER BY position ASC, id ASC`,
-		parentID, excludeID,
-	)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for i, id := range ids {
-		if _, err := conn.ExecContext(ctx, `UPDATE todos SET position = ? WHERE id = ?`, i+1, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func assignListPositionsByCreatedConn(ctx context.Context, conn *sql.Conn, parentID int64) error {
-	rows, err := conn.QueryContext(
-		ctx,
-		`SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC`,
-		parentID,
-	)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for i, id := range ids {
-		if _, err := conn.ExecContext(ctx, `UPDATE todos SET position = ? WHERE id = ?`, i+1, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkNoCycleConn(ctx context.Context, conn *sql.Conn, nodeID, candidateParentID int64) error {
-	cur := candidateParentID
-	for {
-		if cur == nodeID {
-			return machineErr(CodeInvalidParams, "parent assignment would create a cycle")
-		}
-		var parentID sql.NullInt64
-		err := conn.QueryRowContext(ctx, `SELECT parent_id FROM todos WHERE id = ?`, cur).Scan(&parentID)
-		if errors.Is(err, sql.ErrNoRows) || !parentID.Valid {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		cur = parentID.Int64
-	}
-}
-
-func collectActiveSubtreeIDsConn(ctx context.Context, conn *sql.Conn, rootID int64) ([]int64, error) {
-	rows, err := conn.QueryContext(
-		ctx,
-		`WITH RECURSIVE sub(id) AS (
-			SELECT id FROM todos WHERE id = ? AND deleted_at IS NULL
-			UNION ALL
-			SELECT t.id FROM todos t JOIN sub s ON t.parent_id = s.id WHERE t.deleted_at IS NULL
-		) SELECT id FROM sub`,
-		rootID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-func collectDeletedBatchSubtreeIDsConn(ctx context.Context, conn *sql.Conn, rootID int64, rawDeletedAt string) ([]int64, error) {
-	rows, err := conn.QueryContext(
-		ctx,
-		`WITH RECURSIVE sub(id) AS (
-			SELECT id FROM todos WHERE id = ? AND deleted_at = ?
-			UNION ALL
-			SELECT t.id FROM todos t JOIN sub s ON t.parent_id = s.id WHERE t.deleted_at = ?
-		) SELECT id FROM sub`,
-		rootID, rawDeletedAt, rawDeletedAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
 // MachineList lists todos within the given multi-subtree scope, optionally rooted at parentID.
 func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *int64, filter model.ListFilter) ([]*model.Todo, error) {
 	var out []*model.Todo
-	err := s.withConnTx(false, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
@@ -492,7 +446,7 @@ func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *in
 			if err := rs.assertInScope(*parentID); err != nil {
 				return err
 			}
-			target, err := getTodoConn(ctx, conn, *parentID)
+			target, err := getMachineTodoTx(q, *parentID)
 			if err != nil {
 				return err
 			}
@@ -502,7 +456,7 @@ func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *in
 			if !filter.IncludeDeleted && !filter.OnlyDeleted && target.DeletedAt != nil {
 				return machineErr(CodeNotFound, "todo #%d is not visible with the current delete filter", *parentID)
 			}
-			subIDs, err = collectSubtreeIDsMultiConn(ctx, conn, []int64{*parentID})
+			subIDs, err = collectSubtreeIDsMultiTx(q, []int64{*parentID})
 			if err != nil {
 				return err
 			}
@@ -515,7 +469,7 @@ func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *in
 		}
 		query += ` ORDER BY position ASC, id ASC`
 
-		rows, err := conn.QueryContext(ctx, query)
+		rows, err := q.Query(query)
 		if err != nil {
 			return err
 		}
@@ -549,12 +503,12 @@ func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *in
 // MachineNoteSummaries returns note counts and latest timestamps for all in-scope todos.
 func (s *Store) MachineNoteSummaries(scope MachineScope, guard MachineGuard) (map[int64]model.NoteSummary, error) {
 	var out map[int64]model.NoteSummary
-	err := s.withConnTx(false, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
-		rows, err := conn.QueryContext(ctx, `
+		rows, err := q.Query(`
 			SELECT n.todo_id, agg.cnt, n.created_at
 			FROM (SELECT todo_id, COUNT(*) AS cnt, MAX(id) AS max_id FROM notes GROUP BY todo_id) agg
 			JOIN notes n ON n.id = agg.max_id`)
@@ -585,8 +539,8 @@ func (s *Store) MachineSearch(scope MachineScope, guard MachineGuard, query stri
 	}
 
 	var matches map[int64]*model.SearchMatch
-	err := s.withConnTx(false, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
@@ -608,7 +562,7 @@ func (s *Store) MachineSearch(scope MachineScope, guard MachineGuard, query stri
 		if todoDel != "" {
 			todoSQL += ` AND ` + todoDel
 		}
-		rows, err := conn.QueryContext(ctx, todoSQL, pattern, pattern)
+		rows, err := q.Query(todoSQL, pattern, pattern)
 		if err != nil {
 			return err
 		}
@@ -639,7 +593,7 @@ func (s *Store) MachineSearch(scope MachineScope, guard MachineGuard, query stri
 			noteSQL += ` AND ` + noteDel
 		}
 		noteSQL += ` ORDER BY n.id ASC`
-		noteRows, err := conn.QueryContext(ctx, noteSQL, pattern)
+		noteRows, err := q.Query(noteSQL, pattern)
 		if err != nil {
 			return err
 		}
@@ -662,15 +616,15 @@ func (s *Store) MachineSearch(scope MachineScope, guard MachineGuard, query stri
 // MachineShow returns full details, children, and notes of a todo with scope-root redaction.
 func (s *Store) MachineShow(scope MachineScope, guard MachineGuard, id int64, includeDeleted bool) (*MachineShowResult, error) {
 	var res *MachineShowResult
-	err := s.withConnTx(false, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(false, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(id); err != nil {
 			return err
 		}
-		rawTodo, err := getTodoConn(ctx, conn, id)
+		rawTodo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -684,7 +638,7 @@ func (s *Store) MachineShow(scope MachineScope, guard MachineGuard, id int64, in
 			if rs.fullAccess || rs.allowedIDs[*rawTodo.ParentID] {
 				var pid int64
 				var ptopic, pmode string
-				err := conn.QueryRowContext(ctx, `SELECT id, topic, child_mode FROM todos WHERE id = ?`, *rawTodo.ParentID).Scan(&pid, &ptopic, &pmode)
+				err := q.QueryRow(`SELECT id, topic, child_mode FROM todos WHERE id = ?`, *rawTodo.ParentID).Scan(&pid, &ptopic, &pmode)
 				if err == nil {
 					parent = &MachineParentSummary{ID: pid, Topic: ptopic, ChildMode: pmode}
 				} else if !errors.Is(err, sql.ErrNoRows) {
@@ -698,7 +652,7 @@ func (s *Store) MachineShow(scope MachineScope, guard MachineGuard, id int64, in
 			childSQL += ` AND deleted_at IS NULL`
 		}
 		childSQL += ` ORDER BY position ASC, id ASC`
-		cRows, err := conn.QueryContext(ctx, childSQL, id)
+		cRows, err := q.Query(childSQL, id)
 		if err != nil {
 			return err
 		}
@@ -707,7 +661,7 @@ func (s *Store) MachineShow(scope MachineScope, guard MachineGuard, id int64, in
 			return err
 		}
 
-		nRows, err := conn.QueryContext(ctx, `SELECT id, todo_id, content, created_at FROM notes WHERE todo_id = ? ORDER BY id ASC`, id)
+		nRows, err := q.Query(`SELECT id, todo_id, content, created_at FROM notes WHERE todo_id = ? ORDER BY id ASC`, id)
 		if err != nil {
 			return err
 		}
@@ -736,8 +690,8 @@ func (s *Store) MachineShow(scope MachineScope, guard MachineGuard, id int64, in
 	return res, err
 }
 
-// MachineCreate creates a new todo inside a BEGIN IMMEDIATE transaction with scope and sibling guards.
-func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.CreateInput) (*model.Todo, error) {
+// MachineCreate creates a new todo and atomically records creator/activity sidecars inside one BEGIN IMMEDIATE transaction.
+func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, in model.CreateInput) (*model.Todo, error) {
 	topic := strings.TrimSpace(in.Topic)
 	if topic == "" {
 		return nil, machineErr(CodeInvalidParams, "topic cannot be empty")
@@ -765,8 +719,8 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 	}
 
 	var created *model.Todo
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
@@ -783,7 +737,7 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 
 		var parent *model.Todo
 		if in.ParentID != nil {
-			parent, err = getTodoConn(ctx, conn, *in.ParentID)
+			parent, err = getMachineTodoTx(q, *in.ParentID)
 			if err != nil {
 				return err
 			}
@@ -794,7 +748,7 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 
 		pos := 0
 		if parent != nil && parent.ChildMode == model.ChildModeList {
-			cnt, err := countActiveChildrenConn(ctx, conn, parent.ID)
+			cnt, err := countActiveChildrenTx(q, parent.ID)
 			if err != nil {
 				return err
 			}
@@ -808,11 +762,10 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 				if pos > cnt+1 {
 					pos = cnt + 1
 				}
-				if err := assertCanShiftListSiblingsConn(ctx, conn, rs, parent.ID, pos, 0, "reordered"); err != nil {
+				if err := assertCanShiftListSiblingsTx(q, rs, parent.ID, pos, 0, "reordered"); err != nil {
 					return err
 				}
-				if _, err := conn.ExecContext(
-					ctx,
+				if _, err := q.Exec(
 					`UPDATE todos SET position = position + 1 WHERE parent_id = ? AND deleted_at IS NULL AND position >= ?`,
 					parent.ID, pos,
 				); err != nil {
@@ -837,8 +790,7 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 			parentArg = parent.ID
 		}
 
-		res, err := conn.ExecContext(
-			ctx,
+		res, err := q.Exec(
 			`INSERT INTO todos (topic, description, parent_id, child_mode, position, priority, status, deadline, completed_at, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			topic, in.Description, parentArg, childMode, pos, priority, status, deadline, completedAt, nowStr, nowStr,
@@ -850,24 +802,30 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, in model.C
 		if err != nil {
 			return err
 		}
-		created, err = getTodoConn(ctx, conn, createdID)
+		if err := applyCreatorSidecarTx(q, sidecars, createdID, nowStr); err != nil {
+			return err
+		}
+		if err := applyActivitySidecarTx(q, sidecars, createdID, nowStr); err != nil {
+			return err
+		}
+		created, err = getMachineTodoTx(q, createdID)
 		return err
 	})
 	return created, err
 }
 
-// MachineUpdate updates a todo inside a BEGIN IMMEDIATE transaction with scope, protected-root, and provenance guards.
-func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, in model.UpdateInput) (*model.Todo, error) {
+// MachineUpdate updates a todo and atomically records activity sidecars inside one BEGIN IMMEDIATE transaction.
+func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, id int64, in model.UpdateInput) (*model.Todo, error) {
 	var updated *model.Todo
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(id); err != nil {
 			return err
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -957,14 +915,17 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 				if *targetParentID == id {
 					return machineErr(CodeInvalidParams, "parent assignment would create a cycle")
 				}
-				newParent, err := getTodoConn(ctx, conn, *targetParentID)
+				newParent, err := getMachineTodoTx(q, *targetParentID)
 				if err != nil {
 					return err
 				}
 				if newParent.DeletedAt != nil {
 					return machineErr(CodeInvalidParams, "parent #%d is soft-deleted", *targetParentID)
 				}
-				if err := checkNoCycleConn(ctx, conn, id, *targetParentID); err != nil {
+				if err := checkNoCycleTx(q, id, *targetParentID); err != nil {
+					if errors.Is(err, ErrCycle) {
+						return machineErr(CodeInvalidParams, "parent assignment would create a cycle")
+					}
 					return err
 				}
 			}
@@ -976,27 +937,27 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 			todo.ParentID = targetParentID
 
 			if oldParentID != nil {
-				oldParent, err := getTodoConn(ctx, conn, *oldParentID)
+				oldParent, err := getMachineTodoTx(q, *oldParentID)
 				if err != nil {
 					return err
 				}
 				if oldParent.ChildMode == model.ChildModeList {
-					if err := assertCanShiftListSiblingsConn(ctx, conn, rs, *oldParentID, oldPosition+1, id, "reordered"); err != nil {
+					if err := assertCanShiftListSiblingsTx(q, rs, *oldParentID, oldPosition+1, id, "reordered"); err != nil {
 						return err
 					}
-					if err := compactListChildrenConn(ctx, conn, *oldParentID, id); err != nil {
+					if err := compactListChildrenTx(q, *oldParentID, id); err != nil {
 						return err
 					}
 				}
 			}
 
 			if targetParentID != nil {
-				newParent, err := getTodoConn(ctx, conn, *targetParentID)
+				newParent, err := getMachineTodoTx(q, *targetParentID)
 				if err != nil {
 					return err
 				}
 				if newParent.ChildMode == model.ChildModeList {
-					cnt, err := countActiveChildrenConn(ctx, conn, newParent.ID)
+					cnt, err := countActiveChildrenTx(q, newParent.ID)
 					if err != nil {
 						return err
 					}
@@ -1009,11 +970,10 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 						if pos > cnt+1 {
 							pos = cnt + 1
 						}
-						if err := assertCanShiftListSiblingsConn(ctx, conn, rs, newParent.ID, pos, id, "reordered"); err != nil {
+						if err := assertCanShiftListSiblingsTx(q, rs, newParent.ID, pos, id, "reordered"); err != nil {
 							return err
 						}
-						if _, err := conn.ExecContext(
-							ctx,
+						if _, err := q.Exec(
 							`UPDATE todos SET position = position + 1 WHERE parent_id = ? AND deleted_at IS NULL AND position >= ?`,
 							newParent.ID, pos,
 						); err != nil {
@@ -1037,7 +997,7 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 			if todo.ParentID == nil {
 				return machineErr(CodeInvalidParams, "position is only valid when parent has child mode 'list'")
 			}
-			parent, err := getTodoConn(ctx, conn, *todo.ParentID)
+			parent, err := getMachineTodoTx(q, *todo.ParentID)
 			if err != nil {
 				return err
 			}
@@ -1047,7 +1007,7 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 			if *in.Position < 1 {
 				return machineErr(CodeInvalidParams, "position must be >= 1")
 			}
-			newPos, err := reorderSiblingConn(ctx, conn, rs, parent.ID, id, *in.Position)
+			newPos, err := reorderSiblingMachineTx(q, rs, parent.ID, id, *in.Position)
 			if err != nil {
 				return err
 			}
@@ -1056,23 +1016,8 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 
 		if in.ChildMode != nil && oldMode != todo.ChildMode {
 			if rs.enforceEditable {
-				rows, err := conn.QueryContext(ctx, `SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL`, id)
+				childIDs, err := queryIDsTx(q, `SELECT id FROM todos WHERE parent_id = ? AND deleted_at IS NULL`, id)
 				if err != nil {
-					return err
-				}
-				var childIDs []int64
-				for rows.Next() {
-					var cid int64
-					if err := rows.Scan(&cid); err != nil {
-						_ = rows.Close()
-						return err
-					}
-					childIDs = append(childIDs, cid)
-				}
-				if err := rows.Close(); err != nil {
-					return err
-				}
-				if err := rows.Err(); err != nil {
 					return err
 				}
 				for _, cid := range childIDs {
@@ -1082,11 +1027,11 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 				}
 			}
 			if todo.ChildMode == model.ChildModeList {
-				if err := assignListPositionsByCreatedConn(ctx, conn, id); err != nil {
+				if err := assignListPositionsByCreatedTx(q, id); err != nil {
 					return err
 				}
 			} else {
-				if _, err := conn.ExecContext(ctx, `UPDATE todos SET position = 0 WHERE parent_id = ? AND deleted_at IS NULL`, id); err != nil {
+				if _, err := q.Exec(`UPDATE todos SET position = 0 WHERE parent_id = ? AND deleted_at IS NULL`, id); err != nil {
 					return err
 				}
 			}
@@ -1106,8 +1051,7 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 			completedArg = formatTime(*todo.CompletedAt)
 		}
 
-		if _, err := conn.ExecContext(
-			ctx,
+		if _, err := q.Exec(
 			`UPDATE todos
 			 SET topic = ?, description = ?, parent_id = ?, child_mode = ?, position = ?, priority = ?, status = ?, deadline = ?, completed_at = ?, updated_at = ?
 			 WHERE id = ?`,
@@ -1115,8 +1059,11 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 		); err != nil {
 			return err
 		}
+		if err := applyActivitySidecarTx(q, sidecars, id, nowStr); err != nil {
+			return err
+		}
 
-		refreshed, err := getTodoConn(ctx, conn, id)
+		refreshed, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1126,13 +1073,12 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, id int64, 
 	return updated, err
 }
 
-func reorderSiblingConn(ctx context.Context, conn *sql.Conn, rs *resolvedMachineScope, parentID, targetID int64, desiredPos int) (int, error) {
+func reorderSiblingMachineTx(q sqlQuerier, rs *resolvedMachineScope, parentID, targetID int64, desiredPos int) (int, error) {
 	type sib struct {
 		id      int64
 		prevPos int
 	}
-	rows, err := conn.QueryContext(
-		ctx,
+	rows, err := q.Query(
 		`SELECT id, position FROM todos WHERE parent_id = ? AND deleted_at IS NULL AND id != ? ORDER BY position ASC, id ASC`,
 		parentID, targetID,
 	)
@@ -1170,16 +1116,20 @@ func reorderSiblingConn(ctx context.Context, conn *sql.Conn, rs *resolvedMachine
 		isSelf  bool
 	}
 	ordered := make([]entry, 0, total)
+	orderedIDs := make([]int64, 0, total)
 	inserted := false
 	for i, o := range others {
 		if i+1 == pos {
 			ordered = append(ordered, entry{id: targetID, isSelf: true})
+			orderedIDs = append(orderedIDs, targetID)
 			inserted = true
 		}
 		ordered = append(ordered, entry{id: o.id, prevPos: o.prevPos})
+		orderedIDs = append(orderedIDs, o.id)
 	}
 	if !inserted {
 		ordered = append(ordered, entry{id: targetID, isSelf: true})
+		orderedIDs = append(orderedIDs, targetID)
 	}
 
 	if rs.enforceEditable {
@@ -1191,27 +1141,25 @@ func reorderSiblingConn(ctx context.Context, conn *sql.Conn, rs *resolvedMachine
 			}
 		}
 	}
-	for i, e := range ordered {
-		if _, err := conn.ExecContext(ctx, `UPDATE todos SET position = ? WHERE id = ?`, i+1, e.id); err != nil {
-			return 0, err
-		}
+	if err := assignSequentialPositionsTx(q, orderedIDs); err != nil {
+		return 0, err
 	}
 	return pos, nil
 }
 
-// MachineMarkDone marks an active in-scope todo as done.
-func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, id int64) (*model.Todo, bool, error) {
+// MachineMarkDone marks an active in-scope todo as done and records activity atomically if changed.
+func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, id int64) (*model.Todo, bool, error) {
 	var out *model.Todo
 	var changed bool
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(id); err != nil {
 			return err
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1224,14 +1172,16 @@ func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, id int64
 			return nil
 		}
 		nowStr := formatTime(time.Now().UTC())
-		if _, err := conn.ExecContext(
-			ctx,
+		if _, err := q.Exec(
 			`UPDATE todos SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
 			s.cfg.DoneStatus(), nowStr, nowStr, id,
 		); err != nil {
 			return err
 		}
-		refreshed, err := getTodoConn(ctx, conn, id)
+		if err := applyActivitySidecarTx(q, sidecars, id, nowStr); err != nil {
+			return err
+		}
+		refreshed, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1242,19 +1192,19 @@ func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, id int64
 	return out, changed, err
 }
 
-// MachineReopen reopens a done or non-default-status todo to the configured default status.
-func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, id int64) (*model.Todo, bool, error) {
+// MachineReopen reopens a done or non-default-status todo and records activity atomically if changed.
+func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, id int64) (*model.Todo, bool, error) {
 	var out *model.Todo
 	var changed bool
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(id); err != nil {
 			return err
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1268,14 +1218,16 @@ func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, id int64) 
 			return nil
 		}
 		nowStr := formatTime(time.Now().UTC())
-		if _, err := conn.ExecContext(
-			ctx,
+		if _, err := q.Exec(
 			`UPDATE todos SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?`,
 			targetStatus, nowStr, id,
 		); err != nil {
 			return err
 		}
-		refreshed, err := getTodoConn(ctx, conn, id)
+		if err := applyActivitySidecarTx(q, sidecars, id, nowStr); err != nil {
+			return err
+		}
+		refreshed, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1286,8 +1238,8 @@ func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, id int64) 
 	return out, changed, err
 }
 
-// MachineAddNote appends a timestamped note to an active in-scope todo.
-func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, todoID int64, content string, maxNoteBytes int) (*model.Note, error) {
+// MachineAddNote appends a timestamped note and records activity atomically inside one BEGIN IMMEDIATE transaction.
+func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, todoID int64, content string, maxNoteBytes int) (*model.Note, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return nil, machineErr(CodeInvalidParams, "note content cannot be empty")
@@ -1297,15 +1249,15 @@ func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, todoID in
 	}
 
 	var note *model.Note
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(todoID); err != nil {
 			return err
 		}
-		todo, err := getTodoConn(ctx, conn, todoID)
+		todo, err := getMachineTodoTx(q, todoID)
 		if err != nil {
 			return err
 		}
@@ -1314,7 +1266,7 @@ func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, todoID in
 		}
 		now := time.Now().UTC()
 		nowStr := formatTime(now)
-		res, err := conn.ExecContext(ctx, `INSERT INTO notes (todo_id, content, created_at) VALUES (?, ?, ?)`, todoID, trimmed, nowStr)
+		res, err := q.Exec(`INSERT INTO notes (todo_id, content, created_at) VALUES (?, ?, ?)`, todoID, trimmed, nowStr)
 		if err != nil {
 			return err
 		}
@@ -1322,7 +1274,10 @@ func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, todoID in
 		if err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE todos SET updated_at = ? WHERE id = ?`, nowStr, todoID); err != nil {
+		if _, err := q.Exec(`UPDATE todos SET updated_at = ? WHERE id = ?`, nowStr, todoID); err != nil {
+			return err
+		}
+		if err := applyActivitySidecarTx(q, sidecars, todoID, nowStr); err != nil {
 			return err
 		}
 		note = &model.Note{
@@ -1339,8 +1294,8 @@ func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, todoID in
 // MachineSoftDelete soft-deletes a todo and its active subtree atomically with provenance & protected-root guards.
 func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int64) (int, error) {
 	var affected int
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
@@ -1350,7 +1305,7 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 		if !rs.fullAccess && rs.protectedSet[id] {
 			return machineErr(CodeForbidden, "todo #%d is assigned to this agent and cannot be removed", id)
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1358,7 +1313,7 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 			return machineErr(CodeInvalidParams, "todo #%d is already soft-deleted", id)
 		}
 
-		ids, err := collectActiveSubtreeIDsConn(ctx, conn, id)
+		ids, err := collectActiveSubtreeIDsTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1371,12 +1326,12 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 			}
 		}
 		if todo.ParentID != nil {
-			parent, err := getTodoConn(ctx, conn, *todo.ParentID)
+			parent, err := getMachineTodoTx(q, *todo.ParentID)
 			if err != nil {
 				return err
 			}
 			if parent.ChildMode == model.ChildModeList {
-				if err := assertCanShiftListSiblingsConn(ctx, conn, rs, parent.ID, todo.Position+1, id, "reordered"); err != nil {
+				if err := assertCanShiftListSiblingsTx(q, rs, parent.ID, todo.Position+1, id, "reordered"); err != nil {
 					return err
 				}
 			}
@@ -1384,17 +1339,17 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 
 		nowStr := formatTime(time.Now().UTC())
 		for _, targetID := range ids {
-			if _, err := conn.ExecContext(ctx, `UPDATE todos SET deleted_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, targetID); err != nil {
+			if _, err := q.Exec(`UPDATE todos SET deleted_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, targetID); err != nil {
 				return err
 			}
 		}
 		if todo.ParentID != nil {
-			parent, err := getTodoConn(ctx, conn, *todo.ParentID)
+			parent, err := getMachineTodoTx(q, *todo.ParentID)
 			if err != nil {
 				return err
 			}
 			if parent.ChildMode == model.ChildModeList {
-				if err := compactListChildrenConn(ctx, conn, parent.ID, 0); err != nil {
+				if err := compactListChildrenTx(q, parent.ID, 0); err != nil {
 					return err
 				}
 			}
@@ -1407,15 +1362,15 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 
 // MachinePurge permanently deletes a todo and its descendants atomically with provenance & protected-root guards.
 func (s *Store) MachinePurge(scope MachineScope, guard MachineGuard, id int64) error {
-	return s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	return s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
 		if err := rs.assertInScope(id); err != nil {
 			return err
 		}
-		subSet, err := collectSubtreeIDsMultiConn(ctx, conn, []int64{id})
+		subSet, err := collectSubtreeIDsMultiTx(q, []int64{id})
 		if err != nil {
 			return err
 		}
@@ -1427,31 +1382,31 @@ func (s *Store) MachinePurge(scope MachineScope, guard MachineGuard, id int64) e
 				return err
 			}
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
 		if todo.DeletedAt == nil && todo.ParentID != nil {
 			var pid int64
 			var pmode string
-			err := conn.QueryRowContext(ctx, `SELECT id, child_mode FROM todos WHERE id = ?`, *todo.ParentID).Scan(&pid, &pmode)
+			err := q.QueryRow(`SELECT id, child_mode FROM todos WHERE id = ?`, *todo.ParentID).Scan(&pid, &pmode)
 			if err == nil && pmode == model.ChildModeList {
-				if err := assertCanShiftListSiblingsConn(ctx, conn, rs, pid, todo.Position+1, id, "reordered"); err != nil {
+				if err := assertCanShiftListSiblingsTx(q, rs, pid, todo.Position+1, id, "reordered"); err != nil {
 					return err
 				}
 			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
-		if _, err := conn.ExecContext(ctx, `DELETE FROM todos WHERE id = ?`, id); err != nil {
+		if _, err := q.Exec(`DELETE FROM todos WHERE id = ?`, id); err != nil {
 			return err
 		}
 		if todo.DeletedAt == nil && todo.ParentID != nil {
 			var pid int64
 			var pmode string
-			err := conn.QueryRowContext(ctx, `SELECT id, child_mode FROM todos WHERE id = ?`, *todo.ParentID).Scan(&pid, &pmode)
+			err := q.QueryRow(`SELECT id, child_mode FROM todos WHERE id = ?`, *todo.ParentID).Scan(&pid, &pmode)
 			if err == nil && pmode == model.ChildModeList {
-				if err := compactListChildrenConn(ctx, conn, pid, 0); err != nil {
+				if err := compactListChildrenTx(q, pid, 0); err != nil {
 					return err
 				}
 			}
@@ -1460,11 +1415,11 @@ func (s *Store) MachinePurge(scope MachineScope, guard MachineGuard, id int64) e
 	})
 }
 
-// MachineRestore restores a soft-deleted todo and its batch-deleted descendants atomically.
-func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, id int64) (int, error) {
+// MachineRestore restores a soft-deleted todo and its batch-deleted descendants and records activity atomically.
+func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, sidecars *MachineSidecars, id int64) (int, error) {
 	var affected int
-	err := s.withConnTx(true, func(ctx context.Context, conn *sql.Conn) error {
-		rs, err := resolveMachineScopeConn(ctx, conn, scope, guard)
+	err := s.withConnTx(true, func(q sqlQuerier) error {
+		rs, err := resolveMachineScopeTx(q, scope, guard)
 		if err != nil {
 			return err
 		}
@@ -1474,7 +1429,7 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, id int64)
 		if !rs.fullAccess && rs.protectedSet[id] {
 			return machineErr(CodeForbidden, "todo #%d is assigned to this agent and cannot be restored by it", id)
 		}
-		todo, err := getTodoConn(ctx, conn, id)
+		todo, err := getMachineTodoTx(q, id)
 		if err != nil {
 			return err
 		}
@@ -1482,15 +1437,14 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, id int64)
 			return machineErr(CodeInvalidParams, "todo #%d is not soft-deleted", id)
 		}
 
-		// Read raw deleted_at string so batch-restore matches legacy millisecond-formatted timestamps too.
 		var rawDeletedAt sql.NullString
-		if err := conn.QueryRowContext(ctx, `SELECT deleted_at FROM todos WHERE id = ?`, id).Scan(&rawDeletedAt); err != nil {
+		if err := q.QueryRow(`SELECT deleted_at FROM todos WHERE id = ?`, id).Scan(&rawDeletedAt); err != nil {
 			return err
 		}
 
 		var parent *model.Todo
 		if todo.ParentID != nil {
-			parent, err = getTodoConn(ctx, conn, *todo.ParentID)
+			parent, err = getMachineTodoTx(q, *todo.ParentID)
 			if err != nil {
 				return err
 			}
@@ -1502,7 +1456,7 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, id int64)
 			}
 		}
 
-		ids, err := collectDeletedBatchSubtreeIDsConn(ctx, conn, id, rawDeletedAt.String)
+		ids, err := collectDeletedBatchSubtreeIDsTx(q, id, rawDeletedAt.String)
 		if err != nil {
 			return err
 		}
@@ -1517,21 +1471,24 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, id int64)
 
 		nowStr := formatTime(time.Now().UTC())
 		for _, targetID := range ids {
-			if _, err := conn.ExecContext(ctx, `UPDATE todos SET deleted_at = NULL, updated_at = ? WHERE id = ?`, nowStr, targetID); err != nil {
+			if _, err := q.Exec(`UPDATE todos SET deleted_at = NULL, updated_at = ? WHERE id = ?`, nowStr, targetID); err != nil {
 				return err
 			}
 		}
 		if parent != nil && parent.ChildMode == model.ChildModeList {
-			maxPos, err := maxActiveChildPositionConn(ctx, conn, parent.ID, id)
+			maxPos, err := maxActiveChildPositionTx(q, parent.ID, id)
 			if err != nil {
 				return err
 			}
-			if _, err := conn.ExecContext(ctx, `UPDATE todos SET position = ? WHERE id = ?`, maxPos+1, id); err != nil {
+			if _, err := q.Exec(`UPDATE todos SET position = ? WHERE id = ?`, maxPos+1, id); err != nil {
 				return err
 			}
-			if err := compactListChildrenConn(ctx, conn, parent.ID, 0); err != nil {
+			if err := compactListChildrenTx(q, parent.ID, 0); err != nil {
 				return err
 			}
+		}
+		if err := applyActivitySidecarTx(q, sidecars, id, nowStr); err != nil {
+			return err
 		}
 		affected = len(ids)
 		return nil
