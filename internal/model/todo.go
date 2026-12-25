@@ -51,6 +51,12 @@ type NoteSummary struct {
 	LastNoteAt time.Time
 }
 
+// MetadataEntry represents a custom key-value metadata pair attached to a todo.
+type MetadataEntry struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 // SearchMatch records which fields of a todo matched a search query.
 type SearchMatch struct {
 	TodoID             int64

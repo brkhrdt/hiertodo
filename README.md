@@ -11,6 +11,7 @@ A lightweight CLI hierarchical todo tracker written in backwards-compatible Go a
 - **XDG configuration:** Customize statuses (with custom symbols and done flags), priorities, and defaults in `$XDG_CONFIG_HOME/todo/config.json` (or `~/.config/todo/config.json`, `$TODO_CONFIG`, or `--config`).
 - **Interactive / guided mode:** Running subcommands like `todo add`, `todo update`, `todo note`, `todo done`, `todo reopen`, `todo remove`, `todo restore`, `todo show`, or `todo status` without required arguments in a TTY (or with `-i`/`--interactive`) launches guided prompts with a pure-Go filter-and-pick selector (or `fzf` when available on `$PATH`, disable with `TODO_NO_FZF=1`).
 - **Soft-delete & permanent purge:** `remove` soft-deletes items, `restore` recovers them, and `remove --permanent` (or `--purge`) permanently removes them from SQLite.
+- **Per-item key/value metadata (`todo meta`):** Attach arbitrary case-sensitive string keys and string values to individual todos in SQLite, with deterministic listing, `--json` output for scripting/plugins, soft-delete preservation, cascade deletion on purge, and `--subtree` enforcement.
 - **Subtree scoping (`--subtree <id>`):** Restrict a CLI invocation to a single todo and its descendants, preventing reads or writes from revealing or mutating ancestors, siblings, or disjoint trees.
 
 ## Build & Install
@@ -84,7 +85,45 @@ todo remove 3 --permanent
 
 # Inspect active XDG configuration
 todo config
+
+# Manage per-todo key/value metadata (plain or --json)
+todo meta set 1 assigned_agent "agent-1"
+todo meta get 1 assigned_agent
+todo meta list --json 1
+todo meta remove 1 assigned_agent
 ```
+
+## Item Metadata (`todo meta`)
+
+Attach arbitrary custom key/value metadata to individual todos without modifying any other todo fields:
+
+```bash
+# Set or replace a metadata key (use '--' before keys or values starting with '-')
+todo meta set 1 assigned_agent "agent-1"
+todo meta set 1 payload '{"role":"worker","attempt":2}'
+todo meta set 1 empty_flag ""
+todo meta set 1 -- offset -5
+
+# Read a single key or list all metadata on a todo (sorted by key)
+todo meta get 1 assigned_agent
+todo meta get --json 1 assigned_agent
+todo meta list 1
+todo meta list --json 1
+
+# Remove a single key
+todo meta remove 1 assigned_agent
+```
+
+### Metadata Format & Semantics
+- **Keys:** Case-sensitive, nonempty UTF-8 strings (preserved verbatim, never trimmed). Empty keys are rejected.
+- **Values:** Arbitrary UTF-8 strings, including empty strings (`""`), leading/trailing whitespace, newlines, Unicode, and JSON-encoded strings for structured data.
+- **Deterministic output & JSON mode:** `todo meta list` returns keys in ascending UTF-8 binary order. Pass `--json` to `set`, `get`, `list`, or `remove` for lossless machine-readable output:
+  - `set` / `get`: `{"todo_id":1,"key":"assigned_agent","value":"agent-1"}`
+  - `list`: `{"todo_id":1,"metadata":{"assigned_agent":"agent-1"}}`
+  - `remove`: `{"todo_id":1,"key":"assigned_agent","removed":true}`
+- **Isolation & no global lookup:** Every `todo meta` subcommand requires a target `<id>` and only reads or mutates that todo's metadata without touching any other keys or todo fields.
+- **Delete lifecycle:** Soft-delete and restore preserve metadata (metadata writes on soft-deleted todos are rejected, while reads remain allowed). Permanent purge (`remove --permanent` / `--purge`) cascades and deletes metadata for the purged todo and its descendants.
+- **Subtree scoping:** All `todo meta` operations respect `--subtree <id>` transactionally. Metadata on the subtree root and its descendants is accessible; out-of-scope or nonexistent targets fail with exit code `3` (`error: out of scope: ...`) and no side effects.
 
 ## Subtree Scoping (`--subtree <id>`)
 
@@ -125,4 +164,5 @@ todo --subtree 3 add -p 5 "Subtask under descendant #5"
 - `internal/model/todo.go` — Domain structs, constants, and validation/deadline helpers
 - `internal/store/store.go` — SQLite schema, migrations, search, and transactional CRUD/hierarchy operations
 - `internal/cli/cli.go` — Command parsing, tree rendering, and subcommands
+- `internal/cli/meta.go` — Per-item metadata CLI subcommands (`todo meta`) and JSON formatting
 - `internal/cli/prompt.go` — Guided interactive prompts, pure-Go filter-and-pick, and optional `fzf` integration

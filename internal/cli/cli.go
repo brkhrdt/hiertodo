@@ -156,6 +156,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 		err = runReopen(st, cfg, p, cmdArgs, stdout, stderr)
 	case "note":
 		err = runNote(st, cfg, p, stdin, cmdArgs, stdout, stderr)
+	case "meta", "metadata":
+		err = runMeta(st, cmdArgs, stdout, stderr)
 	case "remove", "rm", "delete":
 		err = runRemove(st, cfg, p, cmdArgs, stdout, stderr)
 	case "restore":
@@ -216,6 +218,7 @@ Commands:
   done        Mark a todo as done (alias: complete)
   reopen      Reopen a completed todo
   note        Append a timestamped note to a todo
+  meta        Manage per-todo key/value metadata (set, get, list, remove)
   remove      Soft-delete a todo, or permanently purge with --permanent/--purge (aliases: rm, delete)
   restore     Restore a soft-deleted todo
   config      Display resolved configuration path and active settings
@@ -252,6 +255,8 @@ func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) 
 		fmt.Fprintln(stdout, "Usage: todo reopen <id>\n\nReopen a completed todo.")
 	case "note":
 		_ = newNoteFlagSet(stdout, nil).Parse([]string{"--help"})
+	case "meta", "metadata":
+		printMetaUsage(stdout)
 	case "remove", "rm", "delete":
 		_ = newRemoveFlagSet(stdout, nil, nil).Parse([]string{"--help"})
 	case "restore":

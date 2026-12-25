@@ -17,6 +17,7 @@ import (
 
 var (
 	ErrNotFound          = errors.New("todo not found")
+	ErrMetadataNotFound  = errors.New("metadata key not found")
 	ErrDeleted           = errors.New("todo is soft-deleted")
 	ErrNotDeleted        = errors.New("todo is not soft-deleted")
 	ErrInvalidInput      = errors.New("invalid input")
@@ -57,6 +58,13 @@ BEFORE UPDATE ON notes
 BEGIN
 	SELECT RAISE(ABORT, 'notes are append-only and cannot be updated');
 END;
+
+CREATE TABLE IF NOT EXISTS todo_metadata (
+	todo_id INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+	key TEXT NOT NULL CHECK (length(key) > 0),
+	value TEXT NOT NULL,
+	PRIMARY KEY (todo_id, key)
+);
 `
 
 // Store manages persistence of todos and notes in SQLite.
@@ -1156,6 +1164,160 @@ func scanNoteSummaryRows(rows *sql.Rows) (map[int64]model.NoteSummary, error) {
 	return summaries, nil
 }
 
+// SetMetadata sets or replaces a case-sensitive nonempty metadata key on an active todo
+// without modifying any other metadata keys or todo fields.
+func (s *Store) SetMetadata(todoID int64, key, value string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return err
+		}
+	}
+	if key == "" {
+		return fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
+	}
+
+	todo, err := getTodoTx(tx, todoID)
+	if err != nil {
+		return err
+	}
+	if todo.DeletedAt != nil {
+		return ErrDeleted
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO todo_metadata (todo_id, key, value) VALUES (?, ?, ?)
+		 ON CONFLICT(todo_id, key) DO UPDATE SET value = excluded.value`,
+		todoID, key, value,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetMetadata retrieves the value of a single metadata key on a todo (including soft-deleted todos).
+func (s *Store) GetMetadata(todoID int64, key string) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return "", err
+		}
+	}
+	if key == "" {
+		return "", fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
+	}
+
+	if _, err := getTodoTx(tx, todoID); err != nil {
+		return "", err
+	}
+
+	var value string
+	err = tx.QueryRow(
+		`SELECT value FROM todo_metadata WHERE todo_id = ? AND key = ?`,
+		todoID, key,
+	).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: %q on todo #%d", ErrMetadataNotFound, key, todoID)
+	}
+	if err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+// ListMetadata returns all metadata entries for a todo ordered deterministically by key (binary/UTF-8 order).
+func (s *Store) ListMetadata(todoID int64) ([]model.MetadataEntry, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := getTodoTx(tx, todoID); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(
+		`SELECT key, value FROM todo_metadata WHERE todo_id = ? ORDER BY key COLLATE BINARY ASC`,
+		todoID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	entries := []model.MetadataEntry{}
+	for rows.Next() {
+		var e model.MetadataEntry
+		if err := rows.Scan(&e.Key, &e.Value); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// RemoveMetadata removes a single metadata key from an active todo without modifying other keys or todo fields.
+func (s *Store) RemoveMetadata(todoID int64, key string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if s.scopeRoot != nil {
+		if err := requireInSubtreeTx(tx, *s.scopeRoot, todoID); err != nil {
+			return err
+		}
+	}
+	if key == "" {
+		return fmt.Errorf("%w: metadata key cannot be empty", ErrInvalidInput)
+	}
+
+	todo, err := getTodoTx(tx, todoID)
+	if err != nil {
+		return err
+	}
+	if todo.DeletedAt != nil {
+		return ErrDeleted
+	}
+
+	res, err := tx.Exec(
+		`DELETE FROM todo_metadata WHERE todo_id = ? AND key = ?`,
+		todoID, key,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %q on todo #%d", ErrMetadataNotFound, key, todoID)
+	}
+	return tx.Commit()
+}
+
 func escapeLikePattern(q string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return "%" + r.Replace(q) + "%"
@@ -1455,7 +1617,7 @@ func (s *Store) Restore(id int64) (int, error) {
 	return len(ids), nil
 }
 
-// Purge permanently deletes a todo (active or soft-deleted), cascading to descendants and notes.
+// Purge permanently deletes a todo (active or soft-deleted), cascading to descendants, notes, and metadata.
 func (s *Store) Purge(id int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
