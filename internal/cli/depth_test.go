@@ -4,11 +4,43 @@ import (
 	"bytes"
 	"encoding/json"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	"todo/internal/cli"
 )
+
+var todoIDPattern = regexp.MustCompile(`#(\d+)`)
+
+func extractRenderedIDs(output string) []int64 {
+	var ids []int64
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" || line == "No todos found." {
+			continue
+		}
+		m := todoIDPattern.FindStringSubmatch(line)
+		if len(m) == 2 {
+			if id, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+func assertInt64Slice(t *testing.T, label string, got, want []int64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: got IDs %v, want %v", label, got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("%s: got IDs %v, want %v", label, got, want)
+		}
+	}
+}
 
 func setupDepthTestDB(t *testing.T) string {
 	t.Helper()
@@ -16,11 +48,11 @@ func setupDepthTestDB(t *testing.T) string {
 
 	// Tree 1 (4 levels, mixed list/set):
 	// #1 Project Alpha [list]
-	//   1. #2 Phase One [list] (pos 1)
+	//   1. #3 Phase One [list] (pos 1)
 	//        1. #4 Task 1A [set] (pos 1)
 	//             - #6 Subtask 1A-i (done, desc="deep-needle")
 	//        2. #5 Task 1B [set] (pos 2, overdue, desc="mid-needle")
-	//   2. #3 Phase Two [set] (pos 2, done, desc="phase-needle")
+	//   2. #2 Phase Two [set] (pos 2, done, desc="phase-needle")
 	//        - #7 Task 2A (overdue)
 	// Tree 2:
 	// #8 Standalone Root [set] (done)
@@ -49,37 +81,15 @@ func TestCLIListDepthImplicitAndExplicitRoots(t *testing.T) {
 
 	// Omitting --depth preserves full unbounded output and list ordering (#3 pos 1 before #2 pos 2).
 	unbounded := mustRunCLI(t, dbPath, "list")
-	for _, want := range []string{
-		"#1 Project Alpha",
-		"#3 Phase One",
-		"#4 Task 1A",
-		"#6 Subtask 1A-i",
-		"#5 Task 1B",
-		"#2 Phase Two",
-		"#7 Task 2A",
-		"#8 Standalone Root",
-		"#9 Standalone Child",
-	} {
-		if !strings.Contains(unbounded, want) {
-			t.Fatalf("unbounded list missing %q:\n%s", want, unbounded)
-		}
-	}
-	if strings.Index(unbounded, "#3 Phase One") > strings.Index(unbounded, "#2 Phase Two") {
-		t.Fatalf("expected list-ordered #3 before #2:\n%s", unbounded)
-	}
+	assertInt64Slice(t, "list unbounded", extractRenderedIDs(unbounded), []int64{1, 3, 4, 6, 5, 2, 7, 8, 9})
+
+	// Omitting --depth with --parent 3 preserves old parent-rooted rendering (#3 included).
+	p3Unbounded := mustRunCLI(t, dbPath, "list", "--parent", "3")
+	assertInt64Slice(t, "list --parent 3 (no depth)", extractRenderedIDs(p3Unbounded), []int64{3, 4, 6, 5})
 
 	// Without --parent, --depth 1 shows only top-level items.
 	d1 := mustRunCLI(t, dbPath, "list", "--depth", "1")
-	for _, want := range []string{"#1 Project Alpha", "#8 Standalone Root"} {
-		if !strings.Contains(d1, want) {
-			t.Errorf("list --depth 1 missing %q:\n%s", want, d1)
-		}
-	}
-	for _, forbidden := range []string{"#2 Phase Two", "#3 Phase One", "#4 Task 1A", "#5 Task 1B", "#6 Subtask 1A-i", "#7 Task 2A", "#9 Standalone Child"} {
-		if strings.Contains(d1, forbidden) {
-			t.Errorf("list --depth 1 should omit %q:\n%s", forbidden, d1)
-		}
-	}
+	assertInt64Slice(t, "list --depth 1", extractRenderedIDs(d1), []int64{1, 8})
 
 	// Alias and --depth=N form work identically.
 	d1Alias := mustRunCLI(t, dbPath, "ls", "--depth=1")
@@ -89,30 +99,11 @@ func TestCLIListDepthImplicitAndExplicitRoots(t *testing.T) {
 
 	// Without --parent, --depth 2 shows top-level items and their direct children (preserving list order).
 	d2 := mustRunCLI(t, dbPath, "list", "--depth", "2")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#2 Phase Two", "#8 Standalone Root", "#9 Standalone Child"} {
-		if !strings.Contains(d2, want) {
-			t.Errorf("list --depth 2 missing %q:\n%s", want, d2)
-		}
-	}
-	for _, forbidden := range []string{"#4 Task 1A", "#5 Task 1B", "#6 Subtask 1A-i", "#7 Task 2A"} {
-		if strings.Contains(d2, forbidden) {
-			t.Errorf("list --depth 2 should omit %q:\n%s", forbidden, d2)
-		}
-	}
-	if strings.Index(d2, "#3 Phase One") > strings.Index(d2, "#2 Phase Two") {
-		t.Errorf("list --depth 2 lost list position order:\n%s", d2)
-	}
+	assertInt64Slice(t, "list --depth 2", extractRenderedIDs(d2), []int64{1, 3, 2, 8, 9})
 
 	// Without --parent, --depth 3 includes grandchildren but omits great-grandchildren (#6).
 	d3 := mustRunCLI(t, dbPath, "list", "--depth", "3")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#4 Task 1A", "#5 Task 1B", "#2 Phase Two", "#7 Task 2A"} {
-		if !strings.Contains(d3, want) {
-			t.Errorf("list --depth 3 missing %q:\n%s", want, d3)
-		}
-	}
-	if strings.Contains(d3, "#6 Subtask 1A-i") {
-		t.Errorf("list --depth 3 should omit great-grandchild #6:\n%s", d3)
-	}
+	assertInt64Slice(t, "list --depth 3", extractRenderedIDs(d3), []int64{1, 3, 4, 5, 2, 7, 8, 9})
 
 	// Depth larger than tree depth equals unbounded output.
 	d10 := mustRunCLI(t, dbPath, "list", "--depth", "10")
@@ -120,50 +111,32 @@ func TestCLIListDepthImplicitAndExplicitRoots(t *testing.T) {
 		t.Errorf("list --depth 10 should match unbounded output:\ngot:\n%s\nwant:\n%s", d10, unbounded)
 	}
 
-	// With --parent 3 --depth 1: shows #3 and direct children (#4, #5) without grandchild #6.
+	// With --parent 3 --depth 1: #3 is a depth-0 anchor only; ONLY direct children (#4, #5) are emitted, re-rooted without #3 or grandchild #6.
 	p3d1 := mustRunCLI(t, dbPath, "list", "--parent", "3", "--depth", "1")
-	for _, want := range []string{"#3 Phase One", "#4 Task 1A", "#5 Task 1B"} {
-		if !strings.Contains(p3d1, want) {
-			t.Errorf("list --parent 3 --depth 1 missing %q:\n%s", want, p3d1)
-		}
-	}
-	for _, forbidden := range []string{"#1 Project Alpha", "#6 Subtask 1A-i", "#2 Phase Two", "#8 Standalone Root"} {
-		if strings.Contains(p3d1, forbidden) {
-			t.Errorf("list --parent 3 --depth 1 should omit %q:\n%s", forbidden, p3d1)
-		}
+	assertInt64Slice(t, "list --parent 3 --depth 1", extractRenderedIDs(p3d1), []int64{4, 5})
+	if strings.Contains(p3d1, "#3 Phase One") || strings.Contains(p3d1, "#6 Subtask 1A-i") {
+		t.Errorf("list --parent 3 --depth 1 must not emit #3 or #6:\n%s", p3d1)
 	}
 
-	// With --parent 1 --depth 1: shows #1 and direct children (#3, #2 in list order) without grandchildren.
+	// With --parent 3 --depth 2: direct children (#4, #5) re-rooted + grandchild (#6), omitting #3.
+	p3d2 := mustRunCLI(t, dbPath, "list", "--parent", "3", "--depth", "2")
+	assertInt64Slice(t, "list --parent 3 --depth 2", extractRenderedIDs(p3d2), []int64{4, 6, 5})
+	if strings.Contains(p3d2, "#3 Phase One") {
+		t.Errorf("list --parent 3 --depth 2 must not emit #3:\n%s", p3d2)
+	}
+
+	// With --parent 1 --depth 1: ONLY direct children (#3 pos 1, #2 pos 2 in list order), omitting #1 and grandchildren.
 	p1d1 := mustRunCLI(t, dbPath, "list", "--parent", "1", "--depth", "1")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#2 Phase Two"} {
-		if !strings.Contains(p1d1, want) {
-			t.Errorf("list --parent 1 --depth 1 missing %q:\n%s", want, p1d1)
-		}
-	}
-	for _, forbidden := range []string{"#4 Task 1A", "#5 Task 1B", "#6 Subtask 1A-i", "#7 Task 2A", "#8 Standalone Root"} {
-		if strings.Contains(p1d1, forbidden) {
-			t.Errorf("list --parent 1 --depth 1 should omit %q:\n%s", forbidden, p1d1)
-		}
-	}
-	if strings.Index(p1d1, "#3 Phase One") > strings.Index(p1d1, "#2 Phase Two") {
-		t.Errorf("list --parent 1 --depth 1 lost list position order:\n%s", p1d1)
-	}
+	assertInt64Slice(t, "list --parent 1 --depth 1", extractRenderedIDs(p1d1), []int64{3, 2})
 
-	// With --parent 1 --depth 2: includes grandchildren (#4, #5, #7) but omits great-grandchild (#6).
+	// With --parent 1 --depth 2: direct children + grandchildren (#3 -> #4, #5; #2 -> #7), omitting #1 and great-grandchild #6.
 	p1d2 := mustRunCLI(t, dbPath, "list", "--parent", "1", "--depth", "2")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#4 Task 1A", "#5 Task 1B", "#2 Phase Two", "#7 Task 2A"} {
-		if !strings.Contains(p1d2, want) {
-			t.Errorf("list --parent 1 --depth 2 missing %q:\n%s", want, p1d2)
-		}
-	}
-	if strings.Contains(p1d2, "#6 Subtask 1A-i") {
-		t.Errorf("list --parent 1 --depth 2 should omit #6:\n%s", p1d2)
-	}
+	assertInt64Slice(t, "list --parent 1 --depth 2", extractRenderedIDs(p1d2), []int64{3, 4, 5, 2, 7})
 
-	// With --parent on a leaf (#6) and --depth 1: shows #6 cleanly.
+	// With --parent on a leaf (#6) and --depth 1: no descendants -> "No todos found.", must NOT fall back to printing #6.
 	p6d1 := mustRunCLI(t, dbPath, "list", "--parent", "6", "--depth", "1")
-	if !strings.Contains(p6d1, "#6 Subtask 1A-i") || strings.Contains(p6d1, "#4 Task 1A") {
-		t.Errorf("unexpected list --parent 6 --depth 1 output:\n%s", p6d1)
+	if strings.TrimSpace(p6d1) != "No todos found." {
+		t.Errorf("list --parent 6 --depth 1 should print No todos found., got:\n%s", p6d1)
 	}
 }
 
@@ -172,61 +145,51 @@ func TestCLIListDepthWithFiltersAndSearch(t *testing.T) {
 
 	// --status done --depth 1: only #8 is done at depth 1; #1 (open) must NOT be leaked by done descendants #2/#6.
 	doneD1 := mustRunCLI(t, dbPath, "list", "--status", "done", "--depth", "1")
-	if !strings.Contains(doneD1, "#8 Standalone Root") || strings.Contains(doneD1, "#1 Project Alpha") {
-		t.Errorf("list --status done --depth 1 unexpected:\n%s", doneD1)
-	}
+	assertInt64Slice(t, "list --status done --depth 1", extractRenderedIDs(doneD1), []int64{8})
 
 	// --status done --depth 2: #2 is done at depth 2, so #1 is kept as ancestor context; #3/#6 omitted.
 	doneD2 := mustRunCLI(t, dbPath, "list", "--status", "done", "--depth", "2")
-	for _, want := range []string{"#1 Project Alpha", "#2 Phase Two", "#8 Standalone Root"} {
-		if !strings.Contains(doneD2, want) {
-			t.Errorf("list --status done --depth 2 missing %q:\n%s", want, doneD2)
-		}
-	}
-	for _, forbidden := range []string{"#3 Phase One", "#6 Subtask 1A-i"} {
-		if strings.Contains(doneD2, forbidden) {
-			t.Errorf("list --status done --depth 2 should omit %q:\n%s", forbidden, doneD2)
-		}
+	assertInt64Slice(t, "list --status done --depth 2", extractRenderedIDs(doneD2), []int64{1, 2, 8})
+
+	// --parent 2 --depth 1 --status done: #2 itself is done, but its only child #7 is open -> must NOT fall back to #2.
+	p2DoneD1 := mustRunCLI(t, dbPath, "list", "--parent", "2", "--depth", "1", "--status", "done")
+	if strings.TrimSpace(p2DoneD1) != "No todos found." {
+		t.Errorf("list --parent 2 --depth 1 --status done should not fall back to parent #2, got:\n%s", p2DoneD1)
 	}
 
-	// --search with ancestor context within depth vs excluded deeper matches.
+	// --parent 3 --depth 1 --search deep-needle: #6 is at depth 2 -> omitted at depth 1 -> No todos found.
+	p3SearchD1 := mustRunCLI(t, dbPath, "list", "--parent", "3", "--depth", "1", "--search", "deep-needle")
+	if strings.TrimSpace(p3SearchD1) != "No todos found." {
+		t.Errorf("list --parent 3 --depth 1 --search deep-needle should be empty, got:\n%s", p3SearchD1)
+	}
+
+	// --parent 3 --depth 2 --search deep-needle: #6 matches at depth 2, so #4 is kept as ancestor context among permitted descendants, without #3.
+	p3SearchD2 := mustRunCLI(t, dbPath, "list", "--parent", "3", "--depth", "2", "--search", "deep-needle")
+	assertInt64Slice(t, "list --parent 3 --depth 2 --search deep-needle", extractRenderedIDs(p3SearchD2), []int64{4, 6})
+
+	// --search without --parent: ancestor context within depth vs excluded deeper matches.
 	searchMidD2 := mustRunCLI(t, dbPath, "list", "--search", "mid-needle", "--depth", "2")
-	if !strings.Contains(searchMidD2, "No todos found.") {
-		t.Errorf("mid-needle is at depth 3; --depth 2 should return No todos found, got:\n%s", searchMidD2)
+	if strings.TrimSpace(searchMidD2) != "No todos found." {
+		t.Errorf("mid-needle is at depth 3; --depth 2 should return No todos found., got:\n%s", searchMidD2)
 	}
 	searchMidD3 := mustRunCLI(t, dbPath, "list", "--search", "mid-needle", "--depth", "3")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#5 Task 1B"} {
-		if !strings.Contains(searchMidD3, want) {
-			t.Errorf("list --search mid-needle --depth 3 missing ancestor/match %q:\n%s", want, searchMidD3)
-		}
-	}
-	if strings.Contains(searchMidD3, "#4 Task 1A") || strings.Contains(searchMidD3, "#2 Phase Two") {
-		t.Errorf("list --search mid-needle --depth 3 included non-matching siblings:\n%s", searchMidD3)
-	}
+	assertInt64Slice(t, "list --search mid-needle --depth 3", extractRenderedIDs(searchMidD3), []int64{1, 3, 5})
 
 	// --overdue with --depth: #5 and #7 are overdue at depth 3.
 	overdueD2 := mustRunCLI(t, dbPath, "list", "--overdue", "--depth", "2")
-	if !strings.Contains(overdueD2, "No todos found.") {
-		t.Errorf("overdue items are at depth 3; --depth 2 should return No todos found, got:\n%s", overdueD2)
+	if strings.TrimSpace(overdueD2) != "No todos found." {
+		t.Errorf("overdue items are at depth 3; --depth 2 should return No todos found., got:\n%s", overdueD2)
 	}
 	overdueD3 := mustRunCLI(t, dbPath, "list", "--overdue", "--depth", "3")
-	for _, want := range []string{"#1 Project Alpha", "#3 Phase One", "#5 Task 1B", "#2 Phase Two", "#7 Task 2A"} {
-		if !strings.Contains(overdueD3, want) {
-			t.Errorf("list --overdue --depth 3 missing %q:\n%s", want, overdueD3)
-		}
-	}
+	assertInt64Slice(t, "list --overdue --depth 3", extractRenderedIDs(overdueD3), []int64{1, 3, 5, 2, 7})
 
 	// Soft-deleted subtree with --only-deleted --depth 1 counts from visible deleted root (#3).
 	mustRunCLI(t, dbPath, "remove", "3")
 	onlyDelD1 := mustRunCLI(t, dbPath, "list", "--only-deleted", "--depth", "1")
-	if !strings.Contains(onlyDelD1, "#3 Phase One") {
-		t.Errorf("list --only-deleted --depth 1 missing #3:\n%s", onlyDelD1)
-	}
-	for _, forbidden := range []string{"#4 Task 1A", "#5 Task 1B", "#6 Subtask 1A-i"} {
-		if strings.Contains(onlyDelD1, forbidden) {
-			t.Errorf("list --only-deleted --depth 1 should omit %q:\n%s", forbidden, onlyDelD1)
-		}
-	}
+	assertInt64Slice(t, "list --only-deleted --depth 1", extractRenderedIDs(onlyDelD1), []int64{3})
+	// With --only-deleted --parent 3 --depth 1: direct deleted children (#4, #5) without #3 or #6.
+	onlyDelP3D1 := mustRunCLI(t, dbPath, "list", "--only-deleted", "--parent", "3", "--depth", "1")
+	assertInt64Slice(t, "list --only-deleted --parent 3 --depth 1", extractRenderedIDs(onlyDelP3D1), []int64{4, 5})
 }
 
 func TestCLIListDepthUnderSubtreeScope(t *testing.T) {
@@ -235,36 +198,19 @@ func TestCLIListDepthUnderSubtreeScope(t *testing.T) {
 	// Under --subtree 3 (where #3 -> #4 -> #6, #3 -> #5):
 	// Without --parent, --depth 1 shows only top-level item in scope (#3).
 	subD1 := mustRunCLI(t, dbPath, "--subtree", "3", "list", "--depth", "1")
-	if !strings.Contains(subD1, "#3 Phase One") {
-		t.Errorf("scoped list --depth 1 missing #3:\n%s", subD1)
-	}
-	for _, forbidden := range []string{"#1 Project Alpha", "#4 Task 1A", "#5 Task 1B", "#6 Subtask 1A-i", "#8 Standalone Root"} {
-		if strings.Contains(subD1, forbidden) {
-			t.Errorf("scoped list --depth 1 should omit %q:\n%s", forbidden, subD1)
-		}
-	}
+	assertInt64Slice(t, "--subtree 3 list --depth 1", extractRenderedIDs(subD1), []int64{3})
 
 	// Without --parent, --depth 2 shows #3 and its direct children (#4, #5), omitting #6.
 	subD2 := mustRunCLI(t, dbPath, "--subtree", "3", "list", "--depth", "2")
-	for _, want := range []string{"#3 Phase One", "#4 Task 1A", "#5 Task 1B"} {
-		if !strings.Contains(subD2, want) {
-			t.Errorf("scoped list --depth 2 missing %q:\n%s", want, subD2)
-		}
-	}
-	if strings.Contains(subD2, "#6 Subtask 1A-i") || strings.Contains(subD2, "#1 Project Alpha") {
-		t.Errorf("scoped list --depth 2 leaked deeper or out-of-scope item:\n%s", subD2)
-	}
+	assertInt64Slice(t, "--subtree 3 list --depth 2", extractRenderedIDs(subD2), []int64{3, 4, 5})
 
-	// With --parent 3 --depth 1 under --subtree 3: shows #3 and direct children (#4, #5), omitting #6.
+	// With --parent 3 --depth 1 under --subtree 3: ONLY direct children (#4, #5), omitting #3 and #6.
 	subP3D1 := mustRunCLI(t, dbPath, "--subtree", "3", "list", "--parent", "3", "--depth", "1")
-	for _, want := range []string{"#3 Phase One", "#4 Task 1A", "#5 Task 1B"} {
-		if !strings.Contains(subP3D1, want) {
-			t.Errorf("scoped list --parent 3 --depth 1 missing %q:\n%s", want, subP3D1)
-		}
-	}
-	if strings.Contains(subP3D1, "#6 Subtask 1A-i") || strings.Contains(subP3D1, "#1 Project Alpha") {
-		t.Errorf("scoped list --parent 3 --depth 1 leaked item:\n%s", subP3D1)
-	}
+	assertInt64Slice(t, "--subtree 3 list --parent 3 --depth 1", extractRenderedIDs(subP3D1), []int64{4, 5})
+
+	// With --parent 3 WITHOUT --depth under --subtree 3: preserves old parent-rooted rendering (#3 + descendants).
+	subP3NoDepth := mustRunCLI(t, dbPath, "--subtree", "3", "list", "--parent", "3")
+	assertInt64Slice(t, "--subtree 3 list --parent 3", extractRenderedIDs(subP3NoDepth), []int64{3, 4, 6, 5})
 
 	// Out-of-scope --parent with --depth 1 must still fail with ExitCodeOutOfScope (3) and no leakage.
 	for _, parent := range []string{"1", "2", "8", "999"} {
@@ -345,49 +291,61 @@ func TestMachineListDepth(t *testing.T) {
 		return out
 	}
 
-	assertIDs := func(name string, got, want []int64) {
-		t.Helper()
-		if len(got) != len(want) {
-			t.Fatalf("%s: got IDs %v, want %v", name, got, want)
-		}
-		for i := range got {
-			if got[i] != want[i] {
-				t.Fatalf("%s: got IDs %v, want %v", name, got, want)
-			}
-		}
-	}
-
 	// Unscoped depth 1: top-level roots only (#1, #8).
-	assertIDs("full depth=1", idsOf(execMachine(map[string]any{
+	assertInt64Slice(t, "full depth=1", idsOf(execMachine(map[string]any{
 		"apiVersion": 1,
 		"op":         "list",
 		"scope":      map[string]any{"fullAccess": true},
 		"params":     map[string]any{"depth": 1},
 	})), []int64{1, 8})
 
-	// Explicit parentId=3, depth=1: #3 + direct children (#4, #5), omitting #6.
-	assertIDs("parent=3 depth=1", idsOf(execMachine(map[string]any{
+	// Explicit parentId=3 WITHOUT depth: preserves old parent-rooted behavior (#3 included, SQL ORDER BY position ASC, id ASC).
+	assertInt64Slice(t, "parent=3 no depth", idsOf(execMachine(map[string]any{
+		"apiVersion": 1,
+		"op":         "list",
+		"scope":      map[string]any{"fullAccess": true},
+		"params":     map[string]any{"parentId": 3},
+	})), []int64{6, 3, 4, 5})
+
+	// Explicit parentId=3, depth=1: ONLY direct children (#4, #5), omitting #3 and #6.
+	assertInt64Slice(t, "parent=3 depth=1", idsOf(execMachine(map[string]any{
 		"apiVersion": 1,
 		"op":         "list",
 		"scope":      map[string]any{"fullAccess": true},
 		"params":     map[string]any{"parentId": 3, "depth": 1},
-	})), []int64{3, 4, 5})
+	})), []int64{4, 5})
+
+	// Explicit parentId=3, depth=2: direct children (#4, #5) + grandchild (#6), omitting #3.
+	assertInt64Slice(t, "parent=3 depth=2", idsOf(execMachine(map[string]any{
+		"apiVersion": 1,
+		"op":         "list",
+		"scope":      map[string]any{"fullAccess": true},
+		"params":     map[string]any{"parentId": 3, "depth": 2},
+	})), []int64{6, 4, 5})
+
+	// Explicit parentId=6 (leaf), depth=1: empty slice, must NOT fall back to #6.
+	assertInt64Slice(t, "parent=6 leaf depth=1", idsOf(execMachine(map[string]any{
+		"apiVersion": 1,
+		"op":         "list",
+		"scope":      map[string]any{"fullAccess": true},
+		"params":     map[string]any{"parentId": 6, "depth": 1},
+	})), []int64{})
 
 	// Scoped rootIds=[3] without parentId, depth=1: only scope root #3.
-	assertIDs("scoped [3] depth=1", idsOf(execMachine(map[string]any{
+	assertInt64Slice(t, "scoped [3] depth=1", idsOf(execMachine(map[string]any{
 		"apiVersion": 1,
 		"op":         "list",
 		"scope":      map[string]any{"fullAccess": false, "rootIds": []int64{3}},
 		"params":     map[string]any{"depth": 1},
 	})), []int64{3})
 
-	// Scoped rootIds=[3] with parentId=3, depth=1: #3 + direct children (#4, #5).
-	assertIDs("scoped [3] parent=3 depth=1", idsOf(execMachine(map[string]any{
+	// Scoped rootIds=[3] with parentId=3, depth=1: ONLY direct children (#4, #5), omitting #3 and #6.
+	assertInt64Slice(t, "scoped [3] parent=3 depth=1", idsOf(execMachine(map[string]any{
 		"apiVersion": 1,
 		"op":         "list",
 		"scope":      map[string]any{"fullAccess": false, "rootIds": []int64{3}},
 		"params":     map[string]any{"parentId": 3, "depth": 1},
-	})), []int64{3, 4, 5})
+	})), []int64{4, 5})
 
 	// Out-of-scope parentId with depth=1 -> NOT_FOUND.
 	oos := execMachine(map[string]any{

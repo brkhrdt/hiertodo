@@ -529,10 +529,7 @@ func filterMachineTodosByDepth(todos []*model.Todo, parentID *int64, depth int) 
 
 	maxChildLevels := depth - 1
 	if parentID != nil {
-		if root, ok := byID[*parentID]; ok {
-			startRoots = []*model.Todo{root}
-		}
-		maxChildLevels = depth
+		startRoots = childrenByParent[*parentID]
 	}
 
 	keepIDs := make(map[int64]bool, len(todos))

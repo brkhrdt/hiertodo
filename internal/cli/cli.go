@@ -653,7 +653,7 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, s
 		overdue = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
-	fs.StringVar(depth, "depth", "", "maximum hierarchy depth to display (positive integer; with --parent counts levels below parent, without --parent depth 1 shows top-level items)")
+	fs.StringVar(depth, "depth", "", "maximum hierarchy depth to display (positive integer; with --parent shows descendants up to N levels below parent, without --parent depth 1 shows top-level items)")
 	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
@@ -768,15 +768,15 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 			}
 			return fmt.Errorf("todo #%d is not visible with the current delete filter", parentID)
 		}
-		roots = []*model.Todo{root}
+		if hasDepth {
+			roots = childrenMap[parentID]
+		} else {
+			roots = []*model.Todo{root}
+		}
 	}
 
 	if hasDepth {
-		maxChildLevels := maxDepth - 1
-		if visited["parent"] {
-			maxChildLevels = maxDepth
-		}
-		limitTreeDepth(roots, childrenMap, maxChildLevels)
+		limitTreeDepth(roots, childrenMap, maxDepth-1)
 	}
 
 	if visited["search"] && strings.TrimSpace(searchQuery) == "" {
