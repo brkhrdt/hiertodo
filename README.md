@@ -12,6 +12,7 @@ A lightweight CLI hierarchical todo tracker written in backwards-compatible Go a
 - **Interactive / guided mode:** Running subcommands like `todo add`, `todo update`, `todo note`, `todo done`, `todo reopen`, `todo remove`, `todo restore`, `todo show`, or `todo status` without required arguments in a TTY (or with `-i`/`--interactive`) launches guided prompts with a pure-Go filter-and-pick selector (or `fzf` when available on `$PATH`, disable with `TODO_NO_FZF=1`).
 - **Soft-delete & permanent purge:** `remove` soft-deletes items, `restore` recovers them, and `remove --permanent` (or `--purge`) permanently removes them from SQLite.
 - **Per-item key/value metadata (`todo meta`):** Attach arbitrary case-sensitive string keys and string values to individual todos in SQLite, with deterministic listing, `--json` output for scripting/plugins, soft-delete preservation, cascade deletion on purge, and `--subtree` enforcement.
+- **Optional CLI color (`--color auto|always|never`):** Highlights genuine todo IDs (`#<id>`) and actual search matches in human-readable output when writing to a terminal (`auto`, respecting `NO_COLOR` and `TERM=dumb`), forced on with `--color always`, or forced plain with `--color never`. Redirected/piped output is plain by default, and structured JSON/machine interfaces never emit ANSI escapes.
 - **Subtree scoping (`--subtree <id>`):** Restrict a CLI invocation to a single todo and its descendants, preventing reads or writes from revealing or mutating ancestors, siblings, or disjoint trees.
 
 ## Build & Install
@@ -53,12 +54,14 @@ todo add -p 3 "Check DNS"
 
 # View hierarchy, limit depth, filter overdue items, or search across topics/descriptions/notes
 todo list
+todo list --color always
 todo list --depth 1
 todo list -p 1 -d 1
 todo list -p 1 -s open
 todo list -o
 todo list -q "TLS"
 todo search -p 1 "TLS"
+todo --color never search "TLS"
 
 # Inspect details, children, and full notes at the end
 todo show 1

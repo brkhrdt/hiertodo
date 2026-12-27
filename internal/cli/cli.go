@@ -60,6 +60,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	var forceInteractive bool
 	var showVersion bool
 	var subtree subtreeFlag
+	colorOpt := colorModeFlag{mode: colorAuto}
 	globalFS := flag.NewFlagSet("todo", flag.ContinueOnError)
 	globalFS.SetOutput(stderr)
 	globalFS.StringVar(&dbPath, "db", "", "path to SQLite database file")
@@ -68,6 +69,7 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 	globalFS.BoolVar(&forceInteractive, "i", false, "enable interactive guided prompts (shorthand)")
 	globalFS.BoolVar(&showVersion, "version", false, "print version and exit")
 	globalFS.Var(&subtree, "subtree", "restrict invocation to subtree rooted at todo ID")
+	globalFS.Var(&colorOpt, "color", "colorize human-readable output: auto, always, or never")
 	globalFS.Usage = func() {
 		printMainUsage(stderr)
 	}
@@ -151,15 +153,17 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 		p = newPrompter(stdin, stderr)
 	}
 
+	sty := newStyler(colorOpt.mode, stdout)
+
 	switch cmd {
 	case "add":
-		err = runAdd(st, cfg, p, cmdArgs, stdout, stderr)
+		err = runAdd(st, cfg, p, sty, cmdArgs, stdout, stderr)
 	case "list", "ls", "tree":
-		err = runList(st, cfg, cmdArgs, stdout, stderr)
+		err = runList(st, cfg, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "search", "find":
-		err = runSearch(st, cfg, cmdArgs, stdout, stderr)
+		err = runSearch(st, cfg, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "show", "inspect", "get":
-		err = runShow(st, cfg, p, cmdArgs, stdout, stderr)
+		err = runShow(st, cfg, p, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "update", "edit":
 		err = runUpdate(st, cfg, p, cmdArgs, stdout, stderr)
 	case "status":
@@ -220,7 +224,7 @@ func printMainUsage(w io.Writer) {
 	fmt.Fprint(w, `Hierarchical Todo Tracker (Go + SQLite)
 
 Usage:
-  todo [--db PATH] [--config PATH] [--subtree ID] [-i|--interactive] <command> [options] [arguments]
+  todo [--db PATH] [--config PATH] [--subtree ID] [--color MODE] [-i|--interactive] <command> [options] [arguments]
 
 Commands:
   add         Create a new todo (root or child under a parent)
@@ -244,6 +248,7 @@ Global Options:
   --db PATH       SQLite database path (default: $TODO_DB, config db_path, or ~/.todo.db)
   --config PATH   XDG config file path (default: $TODO_CONFIG, $XDG_CONFIG_HOME/todo/config.json, or ~/.config/todo/config.json)
   --subtree ID    Restrict this invocation to the subtree rooted at todo ID (root and descendants)
+  --color MODE    Colorize human-readable output: auto, always, or never (default: auto)
   --version       Print version and exit
   -i, --interactive
                   Force interactive guided prompts (also auto-enabled on a TTY when args are omitted)
@@ -257,11 +262,11 @@ func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) 
 	case "add":
 		_ = newAddFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "list", "ls", "tree":
-		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "search", "find":
-		_ = newSearchFlagSet(stdout, cfg, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newSearchFlagSet(stdout, cfg, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
-		_ = newShowFlagSet(stdout, nil).Parse([]string{"--help"})
+		_ = newShowFlagSet(stdout, nil, nil).Parse([]string{"--help"})
 	case "update", "edit":
 		_ = newUpdateFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "status":
@@ -437,9 +442,9 @@ func newAddFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priorit
 	return fs
 }
 
-func runAdd(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
+func runAdd(st *store.Store, cfg *config.Config, p *prompter, sty styler, args []string, stdout, stderr io.Writer) error {
 	if p != nil && len(args) == 0 {
-		return runAddInteractive(st, cfg, p, stdout)
+		return runAddInteractive(st, cfg, p, sty, stdout)
 	}
 
 	var topic, desc, mode, priority, status, deadline string
@@ -494,21 +499,21 @@ func runAdd(st *store.Store, cfg *config.Config, p *prompter, args []string, std
 		in.Position = &pos
 	}
 
-	return createAndPrintTodo(st, cfg, in, stdout)
+	return createAndPrintTodo(st, cfg, sty, in, stdout)
 }
 
-func createAndPrintTodo(st *store.Store, cfg *config.Config, in model.CreateInput, stdout io.Writer) error {
+func createAndPrintTodo(st *store.Store, cfg *config.Config, sty styler, in model.CreateInput, stdout io.Writer) error {
 	created, err := st.Create(in)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(stdout, "Created #%d: %s (mode: %s", created.ID, created.Topic, created.ChildMode)
+	fmt.Fprintf(stdout, "Created %s: %s (mode: %s", sty.todoID(created.ID), created.Topic, created.ChildMode)
 	if created.Status != cfg.DefaultStatus() {
 		fmt.Fprintf(stdout, ", status: %s", created.Status)
 	}
 	if created.ParentID != nil {
-		fmt.Fprintf(stdout, ", parent: #%d", *created.ParentID)
+		fmt.Fprintf(stdout, ", parent: %s", sty.todoID(*created.ParentID))
 	}
 	if created.Position > 0 {
 		fmt.Fprintf(stdout, ", pos: %d", created.Position)
@@ -520,7 +525,7 @@ func createAndPrintTodo(st *store.Store, cfg *config.Config, in model.CreateInpu
 	return nil
 }
 
-func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout io.Writer) error {
+func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, sty styler, stdout io.Writer) error {
 	rootID, scoped := st.SubtreeRoot()
 	todos, err := st.List(model.ListFilter{})
 	if err != nil {
@@ -615,7 +620,7 @@ func runAddInteractive(st *store.Store, cfg *config.Config, p *prompter, stdout 
 		Status:      status,
 		Deadline:    deadline,
 	}
-	return createAndPrintTodo(st, cfg, in, stdout)
+	return createAndPrintTodo(st, cfg, sty, in, stdout)
 }
 
 func pickTodo(st *store.Store, cfg *config.Config, p *prompter, title string, filter model.ListFilter, pred func(*model.Todo) bool) (*model.Todo, error) {
@@ -628,7 +633,7 @@ func pickTodo(st *store.Store, cfg *config.Config, p *prompter, title string, fi
 	})
 }
 
-func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
+func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, status, search, color *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -644,6 +649,9 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, s
 	}
 	if search == nil {
 		search = new(string)
+	}
+	if color == nil {
+		color = new(string)
 	}
 	if includeDeleted == nil {
 		includeDeleted = new(bool)
@@ -662,6 +670,7 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, s
 	fs.StringVar(status, "s", "all", "filter by status (shorthand)")
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
 	fs.StringVar(search, "q", "", "filter by query across topics, descriptions, and notes (shorthand)")
+	fs.StringVar(color, "color", string(colorAuto), "colorize output: auto, always, or never")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	fs.BoolVar(overdue, "overdue", false, "show only open todos past their deadline")
@@ -669,7 +678,7 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, s
 	return fs
 }
 
-func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
+func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, color *string, includeDeleted, onlyDeleted *bool) *flag.FlagSet {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -679,6 +688,9 @@ func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status
 	}
 	if status == nil {
 		status = new(string)
+	}
+	if color == nil {
+		color = new(string)
 	}
 	if includeDeleted == nil {
 		includeDeleted = new(bool)
@@ -690,6 +702,7 @@ func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status
 	fs.Int64Var(parentID, "p", 0, "search within subtree rooted at parent ID (shorthand)")
 	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(status, "s", "all", "filter by status (shorthand)")
+	fs.StringVar(color, "color", string(colorAuto), "colorize output: auto, always, or never")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	return fs
@@ -725,11 +738,11 @@ func buildTodoTree(todos []*model.Todo) (map[int64]*model.Todo, map[int64][]*mod
 	return byID, childrenMap, roots
 }
 
-func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runList(st *store.Store, cfg *config.Config, globalColor colorMode, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
-	var depthRaw, status, searchQuery string
+	var depthRaw, status, searchQuery, colorRaw string
 	var includeDeleted, onlyDeleted, overdueOnly bool
-	fs := newListFlagSet(stderr, cfg, &parentID, &depthRaw, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
+	fs := newListFlagSet(stderr, cfg, &parentID, &depthRaw, &status, &searchQuery, &colorRaw, &includeDeleted, &onlyDeleted, &overdueOnly)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -738,6 +751,15 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
+
+	effectiveColor := globalColor
+	if visited["color"] {
+		effectiveColor, err = parseColorMode(colorRaw)
+		if err != nil {
+			return err
+		}
+	}
+	sty := newStyler(effectiveColor, stdout)
 
 	var maxDepth int
 	hasDepth := visited["depth"] || visited["d"]
@@ -791,13 +813,15 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 	if (visited["search"] || visited["q"]) && strings.TrimSpace(searchQuery) == "" {
 		return fmt.Errorf("search query cannot be empty")
 	}
-	if strings.TrimSpace(searchQuery) != "" {
-		matches, err := st.Search(searchQuery, filter)
+	var searchMatches map[int64]*model.SearchMatch
+	trimmedQuery := strings.TrimSpace(searchQuery)
+	if trimmedQuery != "" {
+		searchMatches, err = st.Search(trimmedQuery, filter)
 		if err != nil {
 			return err
 		}
 		roots = filterTreeByPredicate(roots, childrenMap, func(t *model.Todo) bool {
-			return matches[t.ID] != nil
+			return searchMatches[t.ID] != nil
 		})
 	}
 
@@ -830,23 +854,36 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(r, cfg, "", len(childrenMap[r.ID]) > 0, ns)
+		topicQuery := ""
+		if searchMatches != nil && searchMatches[r.ID] != nil && searchMatches[r.ID].MatchedTopic {
+			topicQuery = trimmedQuery
+		}
+		line := formatTodoLineWithStyle(r, cfg, "", len(childrenMap[r.ID]) > 0, ns, sty, topicQuery)
 		fmt.Fprintln(stdout, line)
-		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, nil, "", "")
+		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, searchMatches, false, trimmedQuery, "", sty)
 	}
 	return nil
 }
 
-func runSearch(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+func runSearch(st *store.Store, cfg *config.Config, globalColor colorMode, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
-	var status string
+	var status, colorRaw string
 	var includeDeleted, onlyDeleted bool
-	fs := newSearchFlagSet(stderr, cfg, &parentID, &status, &includeDeleted, &onlyDeleted)
+	fs := newSearchFlagSet(stderr, cfg, &parentID, &status, &colorRaw, &includeDeleted, &onlyDeleted)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
+	effectiveColor := globalColor
+	if visited["color"] {
+		effectiveColor, err = parseColorMode(colorRaw)
+		if err != nil {
+			return err
+		}
+	}
+	sty := newStyler(effectiveColor, stdout)
+
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
 		return fmt.Errorf("usage: todo search [options] <query...>")
@@ -911,10 +948,14 @@ func runSearch(st *store.Store, cfg *config.Config, args []string, stdout, stder
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(r, cfg, "", len(childrenMap[r.ID]) > 0, ns)
+		topicQuery := ""
+		if matches[r.ID] != nil && matches[r.ID].MatchedTopic {
+			topicQuery = query
+		}
+		line := formatTodoLineWithStyle(r, cfg, "", len(childrenMap[r.ID]) > 0, ns, sty, topicQuery)
 		fmt.Fprintln(stdout, line)
-		printMatchContext(stdout, r, matches[r.ID], query, "  ")
-		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, matches, query, "")
+		printMatchContext(stdout, r, matches[r.ID], query, "  ", sty)
+		renderChildren(stdout, r, cfg, childrenMap, noteSummaries, matches, true, query, "", sty)
 	}
 	return nil
 }
@@ -977,7 +1018,7 @@ func filterTreeByPredicate(roots []*model.Todo, childrenMap map[int64][]*model.T
 	return keptRoots
 }
 
-func renderChildren(w io.Writer, parent *model.Todo, cfg *config.Config, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, matches map[int64]*model.SearchMatch, query, prefix string) {
+func renderChildren(w io.Writer, parent *model.Todo, cfg *config.Config, childrenMap map[int64][]*model.Todo, noteSummaries map[int64]model.NoteSummary, matches map[int64]*model.SearchMatch, showMatchContext bool, query, prefix string, sty styler) {
 	children := childrenMap[parent.ID]
 	for i, child := range children {
 		isFirst := i == 0
@@ -1020,24 +1061,28 @@ func renderChildren(w io.Writer, parent *model.Todo, cfg *config.Config, childre
 			s := summary
 			ns = &s
 		}
-		line := formatTodoLine(child, cfg, itemPrefix, hasGrandchildren, ns)
-		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
-		if matches != nil {
-			printMatchContext(w, child, matches[child.ID], query, nextPrefix+"  ")
+		topicQuery := ""
+		if matches != nil && matches[child.ID] != nil && matches[child.ID].MatchedTopic {
+			topicQuery = query
 		}
-		renderChildren(w, child, cfg, childrenMap, noteSummaries, matches, query, nextPrefix)
+		line := formatTodoLineWithStyle(child, cfg, itemPrefix, hasGrandchildren, ns, sty, topicQuery)
+		fmt.Fprintf(w, "%s%s%s\n", prefix, connector, line)
+		if showMatchContext && matches != nil {
+			printMatchContext(w, child, matches[child.ID], query, nextPrefix+"  ", sty)
+		}
+		renderChildren(w, child, cfg, childrenMap, noteSummaries, matches, showMatchContext, query, nextPrefix, sty)
 	}
 }
 
-func printMatchContext(w io.Writer, todo *model.Todo, match *model.SearchMatch, query, indent string) {
+func printMatchContext(w io.Writer, todo *model.Todo, match *model.SearchMatch, query, indent string, sty styler) {
 	if match == nil {
 		return
 	}
 	if match.MatchedDescription {
-		fmt.Fprintf(w, "%smatch (desc): %s\n", indent, snippetAround(todo.Description, query, 72))
+		fmt.Fprintf(w, "%smatch (desc): %s\n", indent, sty.highlightMatches(snippetAround(todo.Description, query, 72), query))
 	}
 	for _, n := range match.MatchedNotes {
-		fmt.Fprintf(w, "%smatch (note %s): %s\n", indent, n.CreatedAt.UTC().Format("2006-01-02"), snippetAround(n.Content, query, 72))
+		fmt.Fprintf(w, "%smatch (note %s): %s\n", indent, n.CreatedAt.UTC().Format("2006-01-02"), sty.highlightMatches(snippetAround(n.Content, query, 72), query))
 	}
 }
 
@@ -1083,6 +1128,10 @@ func snippetAround(text, query string, maxLen int) string {
 }
 
 func formatTodoLine(t *model.Todo, cfg *config.Config, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary) string {
+	return formatTodoLineWithStyle(t, cfg, itemPrefix, hasChildren, noteSummary, styler{}, "")
+}
+
+func formatTodoLineWithStyle(t *model.Todo, cfg *config.Config, itemPrefix string, hasChildren bool, noteSummary *model.NoteSummary, sty styler, highlightQuery string) string {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -1091,7 +1140,11 @@ func formatTodoLine(t *model.Todo, cfg *config.Config, itemPrefix string, hasChi
 	var b strings.Builder
 	b.WriteString(itemPrefix)
 	b.WriteString(box)
-	fmt.Fprintf(&b, " #%d %s", t.ID, t.Topic)
+	topicText := t.Topic
+	if highlightQuery != "" {
+		topicText = sty.highlightMatches(topicText, highlightQuery)
+	}
+	fmt.Fprintf(&b, " %s %s", sty.todoID(t.ID), topicText)
 
 	if t.Status != cfg.DefaultStatus() && t.Status != cfg.DoneStatus() {
 		fmt.Fprintf(&b, " (%s)", t.Status)
@@ -1123,21 +1176,35 @@ func formatTodoLine(t *model.Todo, cfg *config.Config, itemPrefix string, hasChi
 	return b.String()
 }
 
-func newShowFlagSet(out io.Writer, includeDeleted *bool) *flag.FlagSet {
+func newShowFlagSet(out io.Writer, color *string, includeDeleted *bool) *flag.FlagSet {
 	fs := newFlagSet("show", out, "Usage: todo show [options] <id>")
+	if color == nil {
+		color = new(string)
+	}
 	if includeDeleted == nil {
 		includeDeleted = new(bool)
 	}
+	fs.StringVar(color, "color", string(colorAuto), "colorize output: auto, always, or never")
 	fs.BoolVar(includeDeleted, "deleted", false, "allow inspecting a soft-deleted todo")
 	return fs
 }
 
-func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, stdout, stderr io.Writer) error {
+func runShow(st *store.Store, cfg *config.Config, p *prompter, globalColor colorMode, args []string, stdout, stderr io.Writer) error {
+	var colorRaw string
 	var includeDeleted bool
-	fs := newShowFlagSet(stderr, &includeDeleted)
-	if _, err := parseFlags(fs, args); err != nil {
+	fs := newShowFlagSet(stderr, &colorRaw, &includeDeleted)
+	visited, err := parseFlags(fs, args)
+	if err != nil {
 		return err
 	}
+	effectiveColor := globalColor
+	if visited["color"] {
+		effectiveColor, err = parseColorMode(colorRaw)
+		if err != nil {
+			return err
+		}
+	}
+	sty := newStyler(effectiveColor, stdout)
 	var id int64
 	if fs.NArg() == 0 && p != nil {
 		picked, err := pickTodo(st, cfg, p, "Select todo to inspect", model.ListFilter{IncludeDeleted: includeDeleted}, nil)
@@ -1184,7 +1251,7 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 		return err
 	}
 
-	fmt.Fprintf(stdout, "ID:          #%d\n", todo.ID)
+	fmt.Fprintf(stdout, "ID:          %s\n", sty.todoID(todo.ID))
 	fmt.Fprintf(stdout, "Topic:       %s\n", todo.Topic)
 	if todo.CompletedAt != nil {
 		fmt.Fprintf(stdout, "Status:      %s (completed %s)\n", todo.Status, formatDisplayTime(*todo.CompletedAt))
@@ -1202,9 +1269,9 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 		fmt.Fprintln(stdout, "Parent:      none (subtree root)")
 	} else if todo.ParentID != nil {
 		if parent != nil {
-			fmt.Fprintf(stdout, "Parent:      #%d (%s)\n", parent.ID, parent.Topic)
+			fmt.Fprintf(stdout, "Parent:      %s (%s)\n", sty.todoID(parent.ID), parent.Topic)
 		} else {
-			fmt.Fprintf(stdout, "Parent:      #%d\n", *todo.ParentID)
+			fmt.Fprintf(stdout, "Parent:      %s\n", sty.todoID(*todo.ParentID))
 		}
 	} else {
 		fmt.Fprintln(stdout, "Parent:      none (root)")
@@ -1254,7 +1321,7 @@ func runShow(st *store.Store, cfg *config.Config, p *prompter, args []string, st
 				}
 				prefix = fmt.Sprintf("%d. ", pos)
 			}
-			fmt.Fprintf(stdout, "  %s\n", formatTodoLine(c, cfg, prefix, false, nil))
+			fmt.Fprintf(stdout, "  %s\n", formatTodoLineWithStyle(c, cfg, prefix, false, nil, sty, ""))
 		}
 	}
 
