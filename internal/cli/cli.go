@@ -429,7 +429,9 @@ func newAddFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priorit
 	fs.StringVar(mode, "m", cfg.DefaultChildMode(), "child ordering mode (shorthand)")
 	fs.IntVar(pos, "pos", 0, "1-based position (only valid under a 'list' parent)")
 	fs.StringVar(priority, "priority", cfg.DefaultPriority(), "priority: "+strings.Join(cfg.PriorityNames(), ", "))
+	fs.StringVar(priority, "P", cfg.DefaultPriority(), "priority (shorthand)")
 	fs.StringVar(status, "status", cfg.DefaultStatus(), "initial status: "+strings.Join(cfg.StatusNames(), ", "))
+	fs.StringVar(status, "s", cfg.DefaultStatus(), "initial status (shorthand)")
 	fs.StringVar(deadline, "deadline", "", "optional deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)")
 	fs.StringVar(deadline, "due", "", "optional deadline (alias for --deadline)")
 	return fs
@@ -653,12 +655,17 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, s
 		overdue = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
+	fs.Int64Var(parentID, "p", 0, "show subtree rooted at parent ID (shorthand)")
 	fs.StringVar(depth, "depth", "", "maximum hierarchy depth to display (positive integer; with --parent shows descendants up to N levels below parent, without --parent depth 1 shows top-level items)")
+	fs.StringVar(depth, "d", "", "maximum hierarchy depth to display (shorthand)")
 	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
+	fs.StringVar(status, "s", "all", "filter by status (shorthand)")
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
+	fs.StringVar(search, "q", "", "filter by query across topics, descriptions, and notes (shorthand)")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	fs.BoolVar(overdue, "overdue", false, "show only open todos past their deadline")
+	fs.BoolVar(overdue, "o", false, "show only open todos past their deadline (shorthand)")
 	return fs
 }
 
@@ -680,7 +687,9 @@ func newSearchFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status
 		onlyDeleted = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "search within subtree rooted at parent ID")
+	fs.Int64Var(parentID, "p", 0, "search within subtree rooted at parent ID (shorthand)")
 	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
+	fs.StringVar(status, "s", "all", "filter by status (shorthand)")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
 	fs.BoolVar(onlyDeleted, "only-deleted", false, "show only soft-deleted todos")
 	return fs
@@ -731,7 +740,7 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 	}
 
 	var maxDepth int
-	hasDepth := visited["depth"]
+	hasDepth := visited["depth"] || visited["d"]
 	if hasDepth {
 		maxDepth, err = parsePositiveDepth(depthRaw)
 		if err != nil {
@@ -757,7 +766,7 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 
 	byID, childrenMap, roots := buildTodoTree(todos)
 
-	if visited["parent"] {
+	if visited["parent"] || visited["p"] {
 		if parentID <= 0 {
 			return fmt.Errorf("parent id must be a positive integer")
 		}
@@ -779,7 +788,7 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 		limitTreeDepth(roots, childrenMap, maxDepth-1)
 	}
 
-	if visited["search"] && strings.TrimSpace(searchQuery) == "" {
+	if (visited["search"] || visited["q"]) && strings.TrimSpace(searchQuery) == "" {
 		return fmt.Errorf("search query cannot be empty")
 	}
 	if strings.TrimSpace(searchQuery) != "" {
@@ -865,7 +874,7 @@ func runSearch(st *store.Store, cfg *config.Config, args []string, stdout, stder
 	}
 	byID, childrenMap, roots := buildTodoTree(todos)
 
-	if visited["parent"] {
+	if visited["parent"] || visited["p"] {
 		if parentID <= 0 {
 			return fmt.Errorf("parent id must be a positive integer")
 		}
@@ -1312,7 +1321,9 @@ func newUpdateFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, prio
 	fs.BoolVar(root, "root", false, "move todo to top-level (clear parent)")
 	fs.IntVar(pos, "pos", 0, "new 1-based position (under a 'list' parent)")
 	fs.StringVar(priority, "priority", "", "new priority: "+strings.Join(cfg.PriorityNames(), ", "))
+	fs.StringVar(priority, "P", "", "new priority (shorthand)")
 	fs.StringVar(status, "status", "", "new status: "+strings.Join(cfg.StatusNames(), ", "))
+	fs.StringVar(status, "s", "", "new status (shorthand)")
 	fs.StringVar(deadline, "deadline", "", "new deadline (YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or none)")
 	fs.StringVar(deadline, "due", "", "new deadline (alias for --deadline)")
 	fs.BoolVar(clearDeadline, "clear-deadline", false, "clear the deadline")
@@ -1384,14 +1395,14 @@ func runUpdate(st *store.Store, cfg *config.Config, p *prompter, args []string, 
 	if visited["pos"] {
 		in.Position = &pos
 	}
-	if visited["priority"] {
+	if visited["priority"] || visited["P"] {
 		pVal, err := cfg.ParsePriority(priority)
 		if err != nil {
 			return err
 		}
 		in.Priority = &pVal
 	}
-	if visited["status"] {
+	if visited["status"] || visited["s"] {
 		if err := cfg.ValidateStatus(status); err != nil {
 			return err
 		}

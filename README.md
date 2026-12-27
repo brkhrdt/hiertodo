@@ -54,11 +54,11 @@ todo add -p 3 "Check DNS"
 # View hierarchy, limit depth, filter overdue items, or search across topics/descriptions/notes
 todo list
 todo list --depth 1
-todo list --parent 1 --depth 1
-todo list --parent 1 --status open
-todo list --overdue
-todo list --search "TLS"
-todo search "TLS"
+todo list -p 1 -d 1
+todo list -p 1 -s open
+todo list -o
+todo list -q "TLS"
+todo search -p 1 "TLS"
 
 # Inspect details, children, and full notes at the end
 todo show 1
@@ -94,6 +94,21 @@ todo meta get 1 assigned_agent
 todo meta list --json 1
 todo meta remove 1 assigned_agent
 ```
+
+### Short Flag Aliases
+| Subcommand(s) | Long Flag | Short Alias |
+| --- | --- | --- |
+| Global | `--interactive` | `-i` |
+| `add`, `update`, `list`, `search` | `--parent` | `-p` |
+| `add`, `update`, `list`, `search` | `--status` | `-s` |
+| `add`, `update` | `--topic` | `-t` |
+| `add`, `update` | `--desc` | `-d` |
+| `add`, `update` | `--mode` | `-m` |
+| `add`, `update` | `--priority` | `-P` |
+| `list` (`ls`, `tree`) | `--depth` | `-d` |
+| `list` (`ls`, `tree`) | `--search` | `-q` |
+| `list` (`ls`, `tree`) | `--overdue` | `-o` |
+| `note` | `--message` | `-m` |
 
 ## Item Metadata (`todo meta`)
 
