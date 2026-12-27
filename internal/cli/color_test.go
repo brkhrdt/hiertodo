@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -203,6 +204,20 @@ func TestColorTodoIDsAndSearchMatchesParityAndUnicode(t *testing.T) {
 	if hlCJK != "タスク: "+ansiMatch+"日本語"+ansiReset+"テスト" {
 		t.Fatalf("highlightMatches CJK mismatch: %q", hlCJK)
 	}
+	// Consistency with strings.ToLower search semantics: long-s ('ſ') does not lowercase to 's'.
+	if got := sty.highlightMatches("ſample", "s"); got != "ſample" {
+		t.Fatalf("highlightMatches should not highlight non-ToLower fold 'ſ' for 's': %q", got)
+	}
+	// Literal LIKE metacharacters (% and _) match literally without wildcard expansion.
+	mustRunColorCLI(t, dbPath, "add", "Reach 100% foo_bar coverage")
+	litPlain := mustRunColorCLI(t, dbPath, "--color", "never", "search", "100% foo_bar")
+	litColored := mustRunColorCLI(t, dbPath, "--color", "always", "search", "100% foo_bar")
+	if !strings.Contains(litColored, ansiMatch+"100% foo_bar"+ansiReset) {
+		t.Fatalf("expected literal match highlight for 100%% foo_bar:\n%q", litColored)
+	}
+	if stripANSI(litColored) != litPlain {
+		t.Fatalf("stripped literal colored search differed from plain:\ngot:\n%s\nwant:\n%s", stripANSI(litColored), litPlain)
+	}
 
 	// list --search highlights topic matches while preserving exact plain text parity (no extra lines).
 	listSearchPlain := mustRunColorCLI(t, dbPath, "--color", "never", "list", "-q", "café")
@@ -212,6 +227,48 @@ func TestColorTodoIDsAndSearchMatchesParityAndUnicode(t *testing.T) {
 	}
 	if stripANSI(listSearchColored) != listSearchPlain {
 		t.Fatalf("stripped colored list -q differed from plain:\ngot:\n%s\nwant:\n%s", stripANSI(listSearchColored), listSearchPlain)
+	}
+}
+
+func TestTerminalProbeRejectsNonTTYCharDevicePipeAndFile(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	// Real non-TTY character device (/dev/null): ModeCharDevice is true on Unix,
+	// but genuine terminal probing must report false.
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer func() { _ = devNull.Close() }()
+
+	if fi, err := devNull.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+		if isTerminalWriter(devNull) {
+			t.Fatalf("isTerminalWriter(%s) = true for non-TTY character device, want false", os.DevNull)
+		}
+		if resolveColorEnabled(colorAuto, devNull) {
+			t.Fatalf("resolveColorEnabled(auto, %s) = true, want false", os.DevNull)
+		}
+	}
+
+	// Real OS pipe must not be treated as a TTY.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() { _ = pr.Close(); _ = pw.Close() }()
+	if isTerminalWriter(pw) {
+		t.Fatalf("isTerminalWriter(pipe) = true, want false")
+	}
+
+	// Regular file must not be treated as a TTY.
+	tmpFile, err := os.CreateTemp(t.TempDir(), "out-*.txt")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	defer func() { _ = tmpFile.Close() }()
+	if isTerminalWriter(tmpFile) {
+		t.Fatalf("isTerminalWriter(regular file) = true, want false")
 	}
 }
 

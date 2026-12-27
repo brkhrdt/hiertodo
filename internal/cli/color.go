@@ -58,11 +58,7 @@ var isTerminalWriter = func(w io.Writer) bool {
 	if !ok {
 		return false
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	return isTerminalFd(f.Fd())
 }
 
 func resolveColorEnabled(mode colorMode, stdout io.Writer) bool {
@@ -113,11 +109,12 @@ func (s styler) highlightMatches(text, query string) string {
 		return text
 	}
 
+	lowerQ := strings.ToLower(q)
 	var b strings.Builder
 	i := 0
 	for i <= len(textRunes)-qLen {
 		window := string(textRunes[i : i+qLen])
-		if strings.EqualFold(window, q) {
+		if strings.ToLower(window) == lowerQ {
 			b.WriteString(ansiMatch)
 			b.WriteString(window)
 			b.WriteString(ansiReset)
