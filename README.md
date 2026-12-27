@@ -51,8 +51,10 @@ todo add -p 1 --pos 1 "Design schema"
 todo add -p 3 "Verify TLS"
 todo add -p 3 "Check DNS"
 
-# View hierarchy, filter overdue items, or search across topics/descriptions/notes
+# View hierarchy, limit depth, filter overdue items, or search across topics/descriptions/notes
 todo list
+todo list --depth 1
+todo list --parent 1 --depth 1
 todo list --parent 1 --status open
 todo list --overdue
 todo list --search "TLS"
@@ -142,6 +144,10 @@ todo --subtree 3 add -p 5 "Subtask under descendant #5"
 
 ### Scoping Rules
 - **Isolation:** `list`, `search`, `show`, and interactive pickers only expose the subtree root and its descendants. `show <root>` masks the root's external parent (`Parent: none (subtree root)`) and omits its sibling position.
+- **Depth counting (`list --depth <n>`):** `--depth` accepts a positive integer (`>= 1`) and omits deeper descendants; omitting `--depth` preserves unbounded traversal.
+  - **Without `--parent`:** Depth is counted from the top-level items in the applicable scope (`--depth 1` shows only top-level roots, or only the subtree root under `--subtree <id>`; `--depth 2` also includes their direct children).
+  - **With `--parent <id>`:** Depth is counted below the explicit parent (`--parent 3 --depth 1` shows `#3` and its direct children without grandchildren; `--depth 2` adds grandchildren). Out-of-scope `--parent` targets still fail with exit code `3`.
+  - **Filters:** Depth pruning applies to the visible tree before `--status`, `--search`, and `--overdue` filtering, so ancestor context is preserved for matches within the depth limit and deeper hidden items never leak matching ancestors.
 - **Implicit parent for `add`:** Omitting `--parent`/`-p` attaches the new todo under the subtree root. Creating top-level roots or attaching under out-of-scope parents is rejected.
 - **Root boundary protection:** Non-structural updates on the subtree root (`update` topic/description/priority/status/deadline/mode, `status`, `done`, `reopen`, `note`, adding children) are permitted. Structural operations that cross or affect the external parent/siblings (`update --parent`, `update --root`, `update --pos`, `remove`, `remove --permanent`/`--purge`, `restore` on the subtree root) are rejected.
 - **Descendant hierarchy & lifecycle:** Reordering, reparenting within the subtree, soft-deleting, restoring, and purging descendants are permitted. Moving a descendant to `--root` or to an out-of-scope parent is rejected.

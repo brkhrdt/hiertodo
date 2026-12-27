@@ -257,7 +257,7 @@ func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) 
 	case "add":
 		_ = newAddFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "list", "ls", "tree":
-		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "search", "find":
 		_ = newSearchFlagSet(stdout, cfg, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
@@ -365,6 +365,29 @@ func parseID(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid todo id %q (must be a positive integer)", raw)
 	}
 	return id, nil
+}
+
+func parsePositiveDepth(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("invalid depth %q (must be a positive integer)", raw)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, fmt.Errorf("invalid depth %q (must be a positive integer)", raw)
+		}
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, fmt.Errorf("invalid depth %q (value out of range)", raw)
+		}
+		return 0, fmt.Errorf("invalid depth %q (must be a positive integer)", raw)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("invalid depth %q (must be a positive integer)", raw)
+	}
+	return n, nil
 }
 
 func newAddFlagSet(out io.Writer, cfg *config.Config, topic, desc, mode, priority, status, deadline *string, parentID *int64, pos *int) *flag.FlagSet {
@@ -603,13 +626,16 @@ func pickTodo(st *store.Store, cfg *config.Config, p *prompter, title string, fi
 	})
 }
 
-func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
+func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, depth, status, search *string, includeDeleted, onlyDeleted, overdue *bool) *flag.FlagSet {
 	if cfg == nil {
 		cfg = config.Default()
 	}
 	fs := newFlagSet("list", out, "Usage: todo list [options]")
 	if parentID == nil {
 		parentID = new(int64)
+	}
+	if depth == nil {
+		depth = new(string)
 	}
 	if status == nil {
 		status = new(string)
@@ -627,6 +653,7 @@ func newListFlagSet(out io.Writer, cfg *config.Config, parentID *int64, status, 
 		overdue = new(bool)
 	}
 	fs.Int64Var(parentID, "parent", 0, "show subtree rooted at parent ID")
+	fs.StringVar(depth, "depth", "", "maximum hierarchy depth to display (positive integer; with --parent counts levels below parent, without --parent depth 1 shows top-level items)")
 	fs.StringVar(status, "status", "all", "filter by status: all, "+strings.Join(cfg.StatusNames(), ", "))
 	fs.StringVar(search, "search", "", "filter by query across topics, descriptions, and notes")
 	fs.BoolVar(includeDeleted, "deleted", false, "include soft-deleted todos")
@@ -691,9 +718,9 @@ func buildTodoTree(todos []*model.Todo) (map[int64]*model.Todo, map[int64][]*mod
 
 func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr io.Writer) error {
 	var parentID int64
-	var status, searchQuery string
+	var depthRaw, status, searchQuery string
 	var includeDeleted, onlyDeleted, overdueOnly bool
-	fs := newListFlagSet(stderr, cfg, &parentID, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
+	fs := newListFlagSet(stderr, cfg, &parentID, &depthRaw, &status, &searchQuery, &includeDeleted, &onlyDeleted, &overdueOnly)
 
 	visited, err := parseFlags(fs, args)
 	if err != nil {
@@ -701,6 +728,15 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	var maxDepth int
+	hasDepth := visited["depth"]
+	if hasDepth {
+		maxDepth, err = parsePositiveDepth(depthRaw)
+		if err != nil {
+			return err
+		}
 	}
 
 	status = strings.ToLower(strings.TrimSpace(status))
@@ -733,6 +769,14 @@ func runList(st *store.Store, cfg *config.Config, args []string, stdout, stderr 
 			return fmt.Errorf("todo #%d is not visible with the current delete filter", parentID)
 		}
 		roots = []*model.Todo{root}
+	}
+
+	if hasDepth {
+		maxChildLevels := maxDepth - 1
+		if visited["parent"] {
+			maxChildLevels = maxDepth
+		}
+		limitTreeDepth(roots, childrenMap, maxChildLevels)
 	}
 
 	if visited["search"] && strings.TrimSpace(searchQuery) == "" {
@@ -875,6 +919,30 @@ func sortTodoSlice(items []*model.Todo, parentMode string) {
 		}
 		return items[i].ID < items[j].ID
 	})
+}
+
+func limitTreeDepth(roots []*model.Todo, childrenMap map[int64][]*model.Todo, maxChildLevels int) {
+	if maxChildLevels < 0 {
+		return
+	}
+	seen := make(map[int64]bool)
+	var prune func(node *model.Todo, level int)
+	prune = func(node *model.Todo, level int) {
+		if seen[node.ID] {
+			return
+		}
+		seen[node.ID] = true
+		if level >= maxChildLevels {
+			childrenMap[node.ID] = nil
+			return
+		}
+		for _, child := range childrenMap[node.ID] {
+			prune(child, level+1)
+		}
+	}
+	for _, r := range roots {
+		prune(r, 0)
+	}
 }
 
 func filterTreeByPredicate(roots []*model.Todo, childrenMap map[int64][]*model.Todo, pred func(*model.Todo) bool) []*model.Todo {

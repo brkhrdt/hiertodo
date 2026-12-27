@@ -432,8 +432,12 @@ func assertCanShiftListSiblingsTx(q sqlQuerier, rs *resolvedMachineScope, parent
 	return nil
 }
 
-// MachineList lists todos within the given multi-subtree scope, optionally rooted at parentID.
-func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *int64, filter model.ListFilter) ([]*model.Todo, error) {
+// MachineList lists todos within the given multi-subtree scope, optionally rooted at parentID
+// and bounded by positive depth.
+func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *int64, depth *int, filter model.ListFilter) ([]*model.Todo, error) {
+	if depth != nil && *depth <= 0 {
+		return nil, machineErr(CodeInvalidParams, "depth must be a positive integer")
+	}
 	var out []*model.Todo
 	err := s.withConnTx(false, func(q sqlQuerier) error {
 		rs, err := resolveMachineScopeTx(q, scope, guard)
@@ -495,9 +499,67 @@ func (s *Store) MachineList(scope MachineScope, guard MachineGuard, parentID *in
 				out = append(out, rs.projectTodo(t))
 			}
 		}
+
+		if depth != nil && len(out) > 0 {
+			out = filterMachineTodosByDepth(out, parentID, *depth)
+		}
 		return nil
 	})
 	return out, err
+}
+
+func filterMachineTodosByDepth(todos []*model.Todo, parentID *int64, depth int) []*model.Todo {
+	byID := make(map[int64]*model.Todo, len(todos))
+	for _, t := range todos {
+		byID[t.ID] = t
+	}
+	childrenByParent := make(map[int64][]*model.Todo)
+	var startRoots []*model.Todo
+	for _, t := range todos {
+		if t.ParentID != nil {
+			if _, ok := byID[*t.ParentID]; ok {
+				childrenByParent[*t.ParentID] = append(childrenByParent[*t.ParentID], t)
+				continue
+			}
+		}
+		if parentID == nil {
+			startRoots = append(startRoots, t)
+		}
+	}
+
+	maxChildLevels := depth - 1
+	if parentID != nil {
+		if root, ok := byID[*parentID]; ok {
+			startRoots = []*model.Todo{root}
+		}
+		maxChildLevels = depth
+	}
+
+	keepIDs := make(map[int64]bool, len(todos))
+	var visit func(node *model.Todo, level int)
+	visit = func(node *model.Todo, level int) {
+		if keepIDs[node.ID] {
+			return
+		}
+		keepIDs[node.ID] = true
+		if level >= maxChildLevels {
+			return
+		}
+		for _, c := range childrenByParent[node.ID] {
+			visit(c, level+1)
+		}
+	}
+	for _, r := range startRoots {
+		visit(r, 0)
+	}
+
+	filtered := make([]*model.Todo, 0, len(keepIDs))
+	for _, t := range todos {
+		if keepIDs[t.ID] {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered
 }
 
 // MachineNoteSummaries returns note counts and latest timestamps for all in-scope todos.

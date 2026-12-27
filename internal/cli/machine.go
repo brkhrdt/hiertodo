@@ -377,13 +377,14 @@ func dispatchMachineOp(
 	case "list":
 		var p struct {
 			ParentID       *int64 `json:"parentId,omitempty"`
+			Depth          *int   `json:"depth,omitempty"`
 			IncludeDeleted bool   `json:"includeDeleted,omitempty"`
 			OnlyDeleted    bool   `json:"onlyDeleted,omitempty"`
 		}
 		if err := decodeParams(rawParams, &p); err != nil {
 			return writeMachineError(stdout, store.CodeInvalidParams, fmt.Sprintf("invalid list params: %v", err))
 		}
-		todos, err := st.MachineList(scope, guard, p.ParentID, model.ListFilter{
+		todos, err := st.MachineList(scope, guard, p.ParentID, p.Depth, model.ListFilter{
 			IncludeDeleted: p.IncludeDeleted,
 			OnlyDeleted:    p.OnlyDeleted,
 		})
