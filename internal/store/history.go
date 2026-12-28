@@ -113,7 +113,8 @@ func recordCreateHistoryTx(q sqlQuerier, cfg *config.Config, todo *model.Todo, a
 	}
 	if strings.TrimSpace(todo.Description) != "" {
 		detailLines = append(detailLines, "description:")
-		for _, line := range strings.Split(strings.ReplaceAll(todo.Description, "\r\n", "\n"), "\n") {
+		desc := strings.TrimRight(strings.ReplaceAll(todo.Description, "\r\n", "\n"), "\n")
+		for _, line := range strings.Split(desc, "\n") {
 			detailLines = append(detailLines, "  "+line)
 		}
 	}
@@ -214,7 +215,8 @@ func recordUpdateHistoryTx(q sqlQuerier, cfg *config.Config, before, after *mode
 			detailLines = append(detailLines, "description (updated):")
 		}
 		if after.Description != "" {
-			for _, line := range strings.Split(strings.ReplaceAll(after.Description, "\r\n", "\n"), "\n") {
+			desc := strings.TrimRight(strings.ReplaceAll(after.Description, "\r\n", "\n"), "\n")
+			for _, line := range strings.Split(desc, "\n") {
 				detailLines = append(detailLines, "  "+line)
 			}
 		}

@@ -258,6 +258,7 @@ func TestParseRelativeDuration(t *testing.T) {
 		{"1d12h", 36 * time.Hour, true},
 		{"0d", 0, false},
 		{"-2h", -2 * time.Hour, true}, // rejected by parseSinceValue (<= 0)
+		{"999999999999999w", 0, false},
 		{"bogus", 0, false},
 	}
 	for _, tc := range tests {

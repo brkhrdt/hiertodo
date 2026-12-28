@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -162,20 +163,29 @@ func parseRelativeDuration(s string) (time.Duration, bool) {
 			i++
 		}
 		unit := s[unitStart:i]
+		var unitDur time.Duration
 		switch unit {
 		case "w":
-			total += time.Duration(num) * 7 * 24 * time.Hour
+			unitDur = 7 * 24 * time.Hour
 		case "d":
-			total += time.Duration(num) * 24 * time.Hour
+			unitDur = 24 * time.Hour
 		case "h":
-			total += time.Duration(num) * time.Hour
+			unitDur = time.Hour
 		case "m":
-			total += time.Duration(num) * time.Minute
+			unitDur = time.Minute
 		case "s":
-			total += time.Duration(num) * time.Second
+			unitDur = time.Second
 		default:
 			return 0, false
 		}
+		if num < 0 || num > math.MaxInt64/int64(unitDur) {
+			return 0, false
+		}
+		part := time.Duration(num) * unitDur
+		if int64(total) > math.MaxInt64-int64(part) {
+			return 0, false
+		}
+		total += part
 	}
 	return total, i == len(s) && total > 0
 }
@@ -322,6 +332,7 @@ func printHistoryEvent(w io.Writer, sty styler, ev *model.HistoryEvent, verbose 
 
 	normalized := strings.ReplaceAll(ev.Detail, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = strings.TrimRight(normalized, "\n")
 	lines := strings.Split(normalized, "\n")
 
 	limit := maxDetailLines
