@@ -162,6 +162,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, interac
 		err = runList(st, cfg, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "search", "find":
 		err = runSearch(st, cfg, colorOpt.mode, cmdArgs, stdout, stderr)
+	case "history", "hist", "log":
+		err = runHistory(st, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "show", "inspect", "get":
 		err = runShow(st, cfg, p, colorOpt.mode, cmdArgs, stdout, stderr)
 	case "update", "edit":
@@ -230,6 +232,7 @@ Commands:
   add         Create a new todo (root or child under a parent)
   list        Display todos as a hierarchy (aliases: ls, tree)
   search      Search todos across topics, descriptions, and notes (alias: find)
+  history     Show recent recorded todo changes, newest first (aliases: hist, log)
   show        Inspect full details, children, and notes of a todo (aliases: inspect, get)
   update      Update topic, description, child mode, parent, order, priority, status, or deadline (alias: edit)
   status      Set a todo's status directly
@@ -265,6 +268,8 @@ func printCommandHelp(cmd string, cfg *config.Config, stdout, stderr io.Writer) 
 		_ = newListFlagSet(stdout, cfg, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "search", "find":
 		_ = newSearchFlagSet(stdout, cfg, nil, nil, nil, nil, nil).Parse([]string{"--help"})
+	case "history", "hist", "log":
+		_ = newHistoryFlagSet(stdout, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).Parse([]string{"--help"})
 	case "show", "inspect", "get":
 		_ = newShowFlagSet(stdout, nil, nil).Parse([]string{"--help"})
 	case "update", "edit":
