@@ -13,6 +13,7 @@ A lightweight CLI hierarchical todo tracker written in backwards-compatible Go a
 - **Soft-delete & permanent purge:** `remove` soft-deletes items, `restore` recovers them, and `remove --permanent` (or `--purge`) permanently removes them from SQLite.
 - **Per-item key/value metadata (`todo meta`):** Attach arbitrary case-sensitive string keys and string values to individual todos in SQLite, with deterministic listing, `--json` output for scripting/plugins, soft-delete preservation, cascade deletion on purge, and `--subtree` enforcement.
 - **Optional CLI color (`--color auto|always|never`):** Highlights genuine todo IDs (`#<id>`) and actual search matches in human-readable output when writing to a terminal (`auto`, respecting `NO_COLOR` and `TERM=dumb`), forced on with `--color always`, or forced plain with `--color never`. Redirected/piped output is plain by default, and structured JSON/machine interfaces never emit ANSI escapes.
+- **Recent change history (`todo history`):** Append-only SQLite change log (`todo_history`) recorded atomically with every successful mutation (`add`, `status`, `edit`, `note`, `move`, `delete`, `restore`, `purge`), with newest-first one-line summaries, `--parent`/`--todo`/`--type`/`--limit`/`--since`/`--actor` filters, bounded `--verbose` details (`--detail-lines`), `--json`/`--jsonl` output, and `--subtree` scoping.
 - **Subtree scoping (`--subtree <id>`):** Restrict a CLI invocation to a single todo and its descendants, preventing reads or writes from revealing or mutating ancestors, siblings, or disjoint trees.
 
 ## Build & Install
@@ -102,7 +103,7 @@ todo meta remove 1 assigned_agent
 | Subcommand(s) | Long Flag | Short Alias |
 | --- | --- | --- |
 | Global | `--interactive` | `-i` |
-| `add`, `update`, `list`, `search` | `--parent` | `-p` |
+| `add`, `update`, `list`, `search`, `history` | `--parent` | `-p` |
 | `add`, `update`, `list`, `search` | `--status` | `-s` |
 | `add`, `update` | `--topic` | `-t` |
 | `add`, `update` | `--desc` | `-d` |
@@ -112,6 +113,47 @@ todo meta remove 1 assigned_agent
 | `list` (`ls`, `tree`) | `--search` | `-q` |
 | `list` (`ls`, `tree`) | `--overdue` | `-o` |
 | `note` | `--message` | `-m` |
+| `history` (`hist`, `log`) | `--type` | `-t` |
+| `history` (`hist`, `log`) | `--limit` | `-n` |
+| `history` (`hist`, `log`) | `--verbose` | `-v` |
+
+## Change History (`todo history`)
+
+Inspect recent recorded changes across todos, newest first (aliases: `hist`, `log`):
+
+```bash
+# Show recent activity across all recorded event types (one summary line per event)
+todo history
+
+# Limit to a todo and its descendants, filter by event types, and cap the result count
+todo history --parent 1 --type status,note --limit 10
+todo history -p 1 -t status -t edit -n 5
+
+# Inspect a single todo or recent time window (relative duration or UTC timestamp)
+todo history --todo 42
+todo history --since 24h
+todo history --since 7d
+todo history --since 2026-12-01
+
+# Show indented multi-line details with a per-event line cap
+todo history --verbose --detail-lines 3 --limit 5
+
+# Filter by recorded actor (populated from machine sidecars or $TODO_ACTOR)
+todo history --actor worker-1
+
+# Machine-readable structured output (never emits ANSI escapes)
+todo history --json --limit 20
+todo history --jsonl --since 2h
+```
+
+### History Options & Semantics
+- **Recorded event types (`--type` / `-t`):** `add`, `status`, `edit`, `note`, `move`, `delete`, `restore`, `purge`. Defaults to all types. Pass `--type` repeatedly or as a comma-separated list.
+- **Ordering & filtering before limiting:** Events are ordered newest first (`created_at DESC`, tie-broken deterministically by `id DESC`). All filters (`--subtree`, `--parent`, `--todo`, `--type`, `--since`, `--actor`) are applied before `--limit` / `-n`.
+- **One-line summaries & bounded verbose details:** Default output prints strictly one line per event (timestamp, event type, `#id`, single-line topic, single-line summary, and optional actor), collapsing newlines from multiline topics, descriptions, or notes. `--verbose` / `-v` adds 4-space indented detail lines below each summary, capped per event by `--detail-lines <n>` (default `5`) with a `... (N more line(s) truncated)` indicator when truncated.
+- **Time window (`--since`):** Accepts UTC timestamps (`RFC3339`, `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`) or positive relative durations (`30m`, `2h`, `7d`, `2w`, `1d12h`).
+- **Atomicity & append-only log:** History entries are written inside the same SQLite transaction as each successful mutation (no phantom events on failed or no-op mutations) and guarded by a `BEFORE UPDATE` trigger.
+- **Subtree scoping & lifecycle:** `todo --subtree <id> history` restricts visibility to the subtree root, its current descendants, and descendants purged from within the subtree. Items moved out of the subtree are no longer visible; out-of-scope parent references on items moved into the subtree are masked as `(outside scope)` (and omitted from `old_parent_id`/`new_parent_id` in JSON/JSONL). Out-of-scope `--parent` or `--todo` targets fail with exit code `3`.
+- **Legacy database compatibility:** Opening an older database automatically creates `todo_history` and `todo_purged_parents` with an empty log. Past events prior to upgrade are never invented or guessed from existing `created_at`/`updated_at` timestamps; only subsequent mutations are recorded.
 
 ## Item Metadata (`todo meta`)
 
@@ -212,9 +254,12 @@ For programmatic integrations (such as `@agentorg/plugin-todos`) that need typed
 - `cmd/todo/main.go` — CLI entrypoint and TTY detection
 - `internal/config/config.go` — XDG config loading, validation, inline config, and defaults
 - `internal/model/todo.go` — Domain structs, constants, and validation/deadline helpers
+- `internal/model/history.go` — History event types, filter structs, and single-line sanitization helpers
 - `internal/store/store.go` — SQLite schema, migrations, search, and transactional CRUD/hierarchy operations
+- `internal/store/history.go` — Atomic history logging, purged-ancestor tracking, and scoped history queries
 - `internal/store/machine.go` — Multi-subtree and transactional-guard machine store operations
 - `internal/cli/cli.go` — Command parsing, tree rendering, and subcommands
+- `internal/cli/history.go` — `todo history` CLI subcommand, verbose detail capping, and JSON/JSONL output
 - `internal/cli/machine.go` — Version/capabilities handshake and versioned JSON machine interface (`todo version`, `todo machine`)
 - `internal/cli/meta.go` — Per-item metadata CLI subcommands (`todo meta`) and JSON formatting
 - `internal/cli/prompt.go` — Guided interactive prompts, pure-Go filter-and-pick, and optional `fzf` integration
