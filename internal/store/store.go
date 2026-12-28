@@ -65,6 +65,34 @@ CREATE TABLE IF NOT EXISTS todo_metadata (
 	value TEXT NOT NULL,
 	PRIMARY KEY (todo_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS todo_history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	todo_id INTEGER NOT NULL,
+	todo_topic TEXT NOT NULL DEFAULT '',
+	event_type TEXT NOT NULL CHECK (event_type IN ('add', 'status', 'edit', 'note', 'move', 'delete', 'restore', 'purge')),
+	summary TEXT NOT NULL,
+	detail TEXT NOT NULL DEFAULT '',
+	actor TEXT NOT NULL DEFAULT '',
+	old_parent_id INTEGER NULL,
+	new_parent_id INTEGER NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todo_history_todo_id ON todo_history(todo_id);
+CREATE INDEX IF NOT EXISTS idx_todo_history_created_at ON todo_history(created_at);
+CREATE INDEX IF NOT EXISTS idx_todo_history_event_type ON todo_history(event_type);
+
+CREATE TRIGGER IF NOT EXISTS prevent_todo_history_update
+BEFORE UPDATE ON todo_history
+BEGIN
+	SELECT RAISE(ABORT, 'todo history is append-only and cannot be updated');
+END;
+
+CREATE TABLE IF NOT EXISTS todo_purged_parents (
+	todo_id INTEGER PRIMARY KEY,
+	surviving_parent_id INTEGER NULL REFERENCES todos(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todo_purged_parents_surviving ON todo_purged_parents(surviving_parent_id);
 `
 
 // Store manages persistence of todos and notes in SQLite.
@@ -557,6 +585,9 @@ func (s *Store) Create(in model.CreateInput) (*model.Todo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := recordCreateHistoryTx(tx, s.cfg, created, defaultActor(), nowStr); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -726,6 +757,7 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 	if todo.DeletedAt != nil {
 		return nil, ErrDeleted
 	}
+	before := *todo
 
 	if in.Topic != nil {
 		trimmed := strings.TrimSpace(*in.Topic)
@@ -901,6 +933,9 @@ func (s *Store) Update(id int64, in model.UpdateInput) (*model.Todo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := recordUpdateHistoryTx(tx, s.cfg, &before, updated, defaultActor(), nowStr); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -932,6 +967,7 @@ func (s *Store) MarkDone(id int64) (*model.Todo, bool, error) {
 		return todo, false, nil
 	}
 
+	oldStatus := todo.Status
 	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.Exec(
 		`UPDATE todos SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
@@ -942,6 +978,9 @@ func (s *Store) MarkDone(id int64) (*model.Todo, bool, error) {
 
 	updated, err := getTodoTx(tx, id)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := recordStatusHistoryTx(tx, updated, oldStatus, updated.Status, defaultActor(), nowStr); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -976,6 +1015,7 @@ func (s *Store) Reopen(id int64) (*model.Todo, bool, error) {
 		return todo, false, nil
 	}
 
+	oldStatus := todo.Status
 	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.Exec(
 		`UPDATE todos SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?`,
@@ -986,6 +1026,9 @@ func (s *Store) Reopen(id int64) (*model.Todo, bool, error) {
 
 	updated, err := getTodoTx(tx, id)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := recordStatusHistoryTx(tx, updated, oldStatus, updated.Status, defaultActor(), nowStr); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1035,6 +1078,9 @@ func (s *Store) AddNote(todoID int64, content string) (*model.Note, error) {
 		return nil, err
 	}
 	if _, err := tx.Exec(`UPDATE todos SET updated_at = ? WHERE id = ?`, nowStr, todoID); err != nil {
+		return nil, err
+	}
+	if err := recordNoteHistoryTx(tx, todo, trimmed, defaultActor(), nowStr); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1536,6 +1582,11 @@ func (s *Store) SoftDelete(id int64) (int, error) {
 		return 0, err
 	}
 
+	todos, err := fetchTodosByIDsTx(tx, ids)
+	if err != nil {
+		return 0, err
+	}
+
 	nowStr := formatTime(time.Now().UTC())
 	for _, targetID := range ids {
 		if _, err := tx.Exec(
@@ -1556,6 +1607,10 @@ func (s *Store) SoftDelete(id int64) (int, error) {
 				return 0, err
 			}
 		}
+	}
+
+	if err := recordBatchLifecycleHistoryTx(tx, todos, model.HistoryEventDelete, "soft-deleted", defaultActor(), nowStr); err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1608,6 +1663,11 @@ func (s *Store) Restore(id int64) (int, error) {
 		return 0, err
 	}
 
+	todos, err := fetchTodosByIDsTx(tx, ids)
+	if err != nil {
+		return 0, err
+	}
+
 	nowStr := formatTime(time.Now().UTC())
 	for _, targetID := range ids {
 		if _, err := tx.Exec(
@@ -1629,6 +1689,10 @@ func (s *Store) Restore(id int64) (int, error) {
 		if err := compactListChildrenTx(tx, parent.ID, 0); err != nil {
 			return 0, err
 		}
+	}
+
+	if err := recordBatchLifecycleHistoryTx(tx, todos, model.HistoryEventRestore, "restored", defaultActor(), nowStr); err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1657,6 +1721,10 @@ func (s *Store) Purge(id int64) error {
 
 	todo, err := getTodoTx(tx, id)
 	if err != nil {
+		return err
+	}
+
+	if err := recordPurgeHistoryAndAncestorsTx(tx, todo, defaultActor(), formatTime(time.Now().UTC())); err != nil {
 		return err
 	}
 

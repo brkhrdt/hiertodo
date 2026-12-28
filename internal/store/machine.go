@@ -868,7 +868,10 @@ func (s *Store) MachineCreate(scope MachineScope, guard MachineGuard, sidecars *
 			return err
 		}
 		created, err = getMachineTodoTx(q, createdID)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordCreateHistoryTx(q, s.cfg, created, actorFromSidecars(sidecars), nowStr)
 	})
 	return created, err
 }
@@ -891,6 +894,7 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, sidecars *
 		if todo.DeletedAt != nil {
 			return machineErr(CodeInvalidParams, "todo #%d is soft-deleted", id)
 		}
+		before := *todo
 
 		isStructuralOrSpecEdit := in.Topic != nil ||
 			in.Description != nil ||
@@ -1126,6 +1130,9 @@ func (s *Store) MachineUpdate(scope MachineScope, guard MachineGuard, sidecars *
 		if err != nil {
 			return err
 		}
+		if err := recordUpdateHistoryTx(q, s.cfg, &before, refreshed, actorFromSidecars(sidecars), nowStr); err != nil {
+			return err
+		}
 		updated = rs.projectTodo(refreshed)
 		return nil
 	})
@@ -1230,6 +1237,7 @@ func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, sidecars
 			changed = false
 			return nil
 		}
+		oldStatus := todo.Status
 		nowStr := formatTime(time.Now().UTC())
 		if _, err := q.Exec(
 			`UPDATE todos SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?`,
@@ -1242,6 +1250,9 @@ func (s *Store) MachineMarkDone(scope MachineScope, guard MachineGuard, sidecars
 		}
 		refreshed, err := getMachineTodoTx(q, id)
 		if err != nil {
+			return err
+		}
+		if err := recordStatusHistoryTx(q, refreshed, oldStatus, refreshed.Status, actorFromSidecars(sidecars), nowStr); err != nil {
 			return err
 		}
 		out = rs.projectTodo(refreshed)
@@ -1276,6 +1287,7 @@ func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, sidecars *
 			changed = false
 			return nil
 		}
+		oldStatus := todo.Status
 		nowStr := formatTime(time.Now().UTC())
 		if _, err := q.Exec(
 			`UPDATE todos SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?`,
@@ -1288,6 +1300,9 @@ func (s *Store) MachineReopen(scope MachineScope, guard MachineGuard, sidecars *
 		}
 		refreshed, err := getMachineTodoTx(q, id)
 		if err != nil {
+			return err
+		}
+		if err := recordStatusHistoryTx(q, refreshed, oldStatus, refreshed.Status, actorFromSidecars(sidecars), nowStr); err != nil {
 			return err
 		}
 		out = rs.projectTodo(refreshed)
@@ -1337,6 +1352,9 @@ func (s *Store) MachineAddNote(scope MachineScope, guard MachineGuard, sidecars 
 			return err
 		}
 		if err := applyActivitySidecarTx(q, sidecars, todoID, nowStr); err != nil {
+			return err
+		}
+		if err := recordNoteHistoryTx(q, todo, trimmed, actorFromSidecars(sidecars), nowStr); err != nil {
 			return err
 		}
 		note = &model.Note{
@@ -1396,6 +1414,11 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 			}
 		}
 
+		todos, err := fetchTodosByIDsTx(q, ids)
+		if err != nil {
+			return err
+		}
+
 		nowStr := formatTime(time.Now().UTC())
 		for _, targetID := range ids {
 			if _, err := q.Exec(`UPDATE todos SET deleted_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, targetID); err != nil {
@@ -1412,6 +1435,9 @@ func (s *Store) MachineSoftDelete(scope MachineScope, guard MachineGuard, id int
 					return err
 				}
 			}
+		}
+		if err := recordBatchLifecycleHistoryTx(q, todos, model.HistoryEventDelete, "soft-deleted", defaultActor(), nowStr); err != nil {
+			return err
 		}
 		affected = len(ids)
 		return nil
@@ -1456,6 +1482,9 @@ func (s *Store) MachinePurge(scope MachineScope, guard MachineGuard, id int64) e
 			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
+		}
+		if err := recordPurgeHistoryAndAncestorsTx(q, todo, defaultActor(), formatTime(time.Now().UTC())); err != nil {
+			return err
 		}
 		if _, err := q.Exec(`DELETE FROM todos WHERE id = ?`, id); err != nil {
 			return err
@@ -1528,6 +1557,11 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, sidecars 
 			}
 		}
 
+		todos, err := fetchTodosByIDsTx(q, ids)
+		if err != nil {
+			return err
+		}
+
 		nowStr := formatTime(time.Now().UTC())
 		for _, targetID := range ids {
 			if _, err := q.Exec(`UPDATE todos SET deleted_at = NULL, updated_at = ? WHERE id = ?`, nowStr, targetID); err != nil {
@@ -1547,6 +1581,9 @@ func (s *Store) MachineRestore(scope MachineScope, guard MachineGuard, sidecars 
 			}
 		}
 		if err := applyActivitySidecarTx(q, sidecars, id, nowStr); err != nil {
+			return err
+		}
+		if err := recordBatchLifecycleHistoryTx(q, todos, model.HistoryEventRestore, "restored", actorFromSidecars(sidecars), nowStr); err != nil {
 			return err
 		}
 		affected = len(ids)
